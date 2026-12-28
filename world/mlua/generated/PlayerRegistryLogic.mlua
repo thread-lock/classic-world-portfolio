@@ -1,0 +1,139 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/player_registry.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script PlayerRegistryLogic extends Logic
+
+    property number JOIN_INTERVAL = 1
+    property number JOIN_RETRY = 5
+    property number BUSY_RETRY = 2
+    property number MAX_BUSY = 3
+    property number REFUSED_RETRY = 60
+
+    method any new()
+      return { players = {}, leaving = {}, order = {}, ticket = 0, nextJoinAt = 0 }
+    end
+
+    method void enter(any r, any userId)
+      r.players[userId] = { state = 'joining', ticket = 0, tryAt = 0, busy = 0 }
+      r.order[#r.order + 1] = userId
+    end
+
+    method any nextJoin(any r, any now)
+      if now < r.nextJoinAt then return nil end
+      local waiting, picked = {}, nil
+      for _, userId in ipairs(r.order) do
+        local p = r.players[userId]
+        if p ~= nil and p.state == 'joining' then
+          waiting[#waiting + 1] = userId
+          if picked == nil and now >= p.tryAt then picked = userId end
+        end
+      end
+      r.order = waiting -- 들어왔거나 나간 유저는 대기열에서 뺀다
+      if picked == nil then return nil end
+      r.ticket = r.ticket + 1
+      r.nextJoinAt = now + self.JOIN_INTERVAL
+      r.players[picked].ticket = r.ticket
+      r.players[picked].tryAt = now + self.JOIN_RETRY
+      return { userId = picked, ticket = r.ticket, takeover = r.players[picked].busy >= self.MAX_BUSY }
+    end
+
+    method void waitForOther(any r, any userId, any ticket, any now)
+      local p = r.players[userId]
+      if p == nil or p.state ~= 'joining' or p.ticket ~= ticket then return end
+      p.busy = p.busy + 1
+      p.tryAt = now + self.BUSY_RETRY
+    end
+
+    method void refused(any r, any userId, any ticket, any now)
+      local p = r.players[userId]
+      if p == nil or p.state ~= 'joining' or p.ticket ~= ticket then return end
+      p.tryAt = now + self.REFUSED_RETRY
+    end
+
+    method any joined(any r, any userId, any ticket, any info)
+      local p = r.players[userId]
+      if p == nil or p.state ~= 'joining' or p.ticket ~= ticket then return false end
+      p.state = 'online'
+      p.accountId = info.accountId
+      p.token = info.token
+      p.character = { id = info.character.id, level = info.character.level, exp = info.character.exp, state = info.character }
+      -- 이 캐릭터의 옛 세션은 이미 끝난 것이므로 저장을 기다리지 않고 정리해도 된다.
+      for _, s in ipairs(r.leaving) do
+        if s.characterId == p.character.id then s.characterId = nil end
+      end
+      return true
+    end
+
+    method void leave(any r, any userId)
+      local p = r.players[userId]
+      if p == nil then return end
+      r.players[userId] = nil
+      if p.state ~= 'online' then return end
+      r.leaving[#r.leaving + 1] = { accountId = p.accountId, token = p.token, characterId = p.character.id }
+    end
+
+    method void abandon(any r, any accountId, any token)
+      r.leaving[#r.leaving + 1] = { accountId = accountId, token = token }
+    end
+
+    method any hasLeaving(any r)
+      return #r.leaving > 0
+    end
+
+    method any takeLogouts(any r, any max, any unsaved)
+      local ready, rest = {}, {}
+      for _, s in ipairs(r.leaving) do
+        local waiting = s.characterId ~= nil and unsaved[s.characterId] == true
+        if not waiting and #ready < max then
+          ready[#ready + 1] = { accountId = s.accountId, token = s.token }
+        else
+          rest[#rest + 1] = s
+        end
+      end
+      r.leaving = rest
+      return ready
+    end
+
+    method any characterOf(any r, any userId)
+      local p = r.players[userId]
+      if p == nil or p.state ~= 'online' then return nil end
+      return p.character
+    end
+
+    method any sessions(any r)
+      local list = {}
+      for userId, p in pairs(r.players) do
+        if p.state == 'online' then
+          list[#list + 1] = { userId = userId, accountId = p.accountId, token = p.token }
+        end
+      end
+      return list
+    end
+
+    method any applyExpired(any r, any sent, any expired)
+      local gone = {}
+      for _, accountId in ipairs(expired) do gone[accountId] = true end
+      local kick = {}
+      for _, s in ipairs(sent) do
+        local p = r.players[s.userId]
+        if gone[s.accountId] and p ~= nil and p.state == 'online' and p.token == s.token then
+          r.players[s.userId] = nil
+          kick[#kick + 1] = s.userId
+        end
+      end
+      return kick
+    end
+
+    method any sync(any r, any saved)
+      for _, p in pairs(r.players) do
+        if p.state == 'online' and p.character.id == saved.characterId then
+          p.character.level = saved.level
+          p.character.exp = saved.exp
+          return p.character
+        end
+      end
+      return nil
+    end
+
+end

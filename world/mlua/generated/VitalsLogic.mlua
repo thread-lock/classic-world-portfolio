@@ -1,0 +1,94 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/vitals.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script VitalsLogic extends Logic
+
+    property number INVINCIBLE_AFTER_HIT = 1.2
+    property number INVINCIBLE_AFTER_REVIVE = 3
+    property number REGEN_INTERVAL = 5
+
+    method any new(any maxHp, any maxMp)
+      return { hp = maxHp, mp = maxMp, maxHp = maxHp, maxMp = maxMp, dead = false, nextActAt = 0, invincibleUntil = 0, regenIn = 5, buffs = {} }
+    end
+
+    method void setMax(any v, any maxHp, any maxMp, any full)
+      v.maxHp = maxHp
+      v.maxMp = maxMp
+      if v.dead then return end
+      if full then
+        v.hp = maxHp
+        v.mp = maxMp
+      end
+      v.hp = math.min(v.hp, maxHp)
+      v.mp = math.min(v.mp, maxMp)
+    end
+
+    method any canBeHit(any v, any now)
+      return not v.dead and now >= v.invincibleUntil
+    end
+
+    method any damage(any v, any amount, any now)
+      if amount <= 0 or not self:canBeHit(v, now) then return 0 end
+      local dealt = math.min(amount, v.hp)
+      v.hp = v.hp - dealt
+      v.invincibleUntil = now + self.INVINCIBLE_AFTER_HIT
+      if v.hp <= 0 then
+        v.dead = true
+        v.buffs = {}
+      end
+      return dealt
+    end
+
+    method any heal(any v, any hp, any mp)
+      if v.dead then return false end
+      local useful = (hp > 0 and v.hp < v.maxHp) or (mp > 0 and v.mp < v.maxMp)
+      if not useful then return false end
+      v.hp = math.min(v.hp + hp, v.maxHp)
+      v.mp = math.min(v.mp + mp, v.maxMp)
+      return true
+    end
+
+    method void revive(any v, any now)
+      v.dead = false
+      v.hp = v.maxHp
+      v.mp = v.maxMp
+      v.invincibleUntil = now + self.INVINCIBLE_AFTER_REVIVE
+    end
+
+    method any act(any v, any now, any interval, any mpCost)
+      if v.dead then return 'DEAD' end
+      if now < v.nextActAt then return 'TOO_FAST' end
+      if v.mp < mpCost then return 'NO_MP' end
+      v.mp = v.mp - mpCost
+      v.nextActAt = now + interval
+      return nil
+    end
+
+    method void addBuff(any v, any code, any value, any untilTime)
+      v.buffs[tostring(code)] = { value = value, untilTime = untilTime }
+    end
+
+    method any buffTotal(any v, any now)
+      local sum = 0
+      local kept = {}
+      for code, b in pairs(v.buffs) do
+        if now < b.untilTime then
+          kept[code] = b
+          sum = sum + b.value
+        end
+      end
+      v.buffs = kept
+      return sum
+    end
+
+    method void regen(any v, any dt)
+      if v.dead then return end
+      v.regenIn = v.regenIn - dt
+      if v.regenIn > 0 then return end
+      v.regenIn = self.REGEN_INTERVAL
+      v.hp = math.min(v.hp + 2 + math.floor(v.maxHp / 50), v.maxHp)
+      v.mp = math.min(v.mp + 2 + math.floor(v.maxMp / 50), v.maxMp)
+    end
+
+end

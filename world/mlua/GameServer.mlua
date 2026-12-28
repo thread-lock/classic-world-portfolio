@@ -1,0 +1,710 @@
+-- MSW 공식 mLua 언어 서버의 진단을 통과한 파일입니다(npm run check:mlua).
+--
+-- 유저 화면(GameClient)이 보낸 요청을 서버에서 받아 백엔드에 전달하고, 결과를 그 유저에게만 돌려준다.
+--
+-- 규칙
+-- - 누가 보냈는지는 MSW 가 주는 senderUserId 로만 정한다. 클라이언트가 보낸 캐릭터 번호나 유저 번호는 받지 않는다.
+--   받으면 남의 캐릭터로 구매하거나 남의 우편을 수령하는 요청을 만들 수 있다.
+-- - 수량과 가격처럼 클라이언트가 정하는 값은 백엔드가 검사한다(음수, 상한, 잔액). 여기서는 형식만 맞춘다.
+-- - 요청마다 BackendClient 의 유저 몫(1분에 20회)을 쓴다. 버튼을 연타해도 채널의 요청 한도를 혼자 쓰지 못한다.
+-- - 결과는 JSON 문자열 하나로 보낸다. kind 로 어떤 화면의 것인지 구분한다.
+@Logic
+script GameServer extends Logic
+
+    -- 시험용 버튼(사냥, 보스 공격)을 받을지. 실제 서비스에서는 끈다. 켜 두면 유저가 버튼으로 보상을 만들 수 있다.
+    property boolean DebugActions = false
+    property integer BossId = 1
+    -- 지금 시즌의 이름. 보스가 데미지를 보고할 때(MonsterBrain)와 순위를 볼 때 모두 이 값을 쓴다.
+    property string BossSeason = "season1"
+    property integer HuntExp = 10
+    property integer Counter = 0
+    property number Wait = 0
+    -- 여럿이 같이 보는 조회 결과(랭킹, 채널 인원, 거래소 목록)를 잠깐 기억해 둔다.
+    -- 월드 서버가 밖으로 보낼 수 있는 요청은 채널 전체가 분당 120회라, 같은 화면을 여러 명이 열어도 요청은 한 번만 나가게 한다.
+    property any Cache = nil
+    property integer CacheCount = 0
+    -- 기억해 둔 것을 버린 횟수. 버리기 전에 보낸 조회의 답을 가려내는 데 쓴다.
+    property integer CacheTurn = 0
+    property number RankingSeconds = 15
+    property number ChannelSeconds = 10
+    property number MarketSeconds = 3
+    property number HistorySeconds = 10
+
+    -- 기억해 둔 조회 결과가 아직 새것이면 그것을 주고(요청도, 유저의 몫도 쓰지 않는다), 아니면 백엔드에 묻는다.
+    -- 돌려주는 표는 여러 유저가 같이 쓰므로 받은 쪽에서 고치지 않는다.
+    @ExecSpace("ServerOnly")
+    method table Fetch(any character, string key, number seconds, string path)
+        local now = _BackendClient.Clock
+        if self.Cache == nil then
+            self.Cache = {}
+            self.CacheCount = 0
+        end
+        local hit = self.Cache[key]
+        if hit ~= nil and now - hit.at < seconds then return hit.res end
+        if not _RequestBudgetLogic:allowsUser(_BackendClient.Budget, now, character.id) then return { error = "BUSY" } end
+        local turn = self.CacheTurn
+        local res = self:Wrap(_BackendClient:Get(path, character.id))
+        -- 기다리는 동안 누가 거래해 목록을 버렸으면(Forget) 이 답은 거래 전의 것일 수 있다. 기억하지 않는다.
+        if res.error == nil and turn == self.CacheTurn then
+            -- 거래소 목록은 아이템 번호마다 따로 기억한다. 번호는 화면이 보내는 값이라, 끝없이 늘지 않게 많아지면 비운다.
+            if self.Cache[key] == nil then
+                if self.CacheCount >= 64 then
+                    self.Cache = {}
+                    self.CacheCount = 0
+                end
+                self.CacheCount = self.CacheCount + 1
+            end
+            self.Cache[key] = { at = now, res = res }
+        end
+        return res
+    end
+
+    -- 내가 사거나 팔아 목록이 바뀌었으면 기억해 둔 것을 버린다. 바로 다시 열었을 때 방금 한 일이 보여야 한다.
+    @ExecSpace("ServerOnly")
+    method void Forget()
+        self.Cache = {}
+        self.CacheCount = 0
+        self.CacheTurn = self.CacheTurn + 1
+    end
+
+    @ExecSpace("ServerOnly")
+    method any CharacterOf(string userId)
+        if _BackendClient.Registry == nil then return nil end
+        return _PlayerRegistryLogic:characterOf(_BackendClient.Registry, userId)
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Reply(string userId, string kind, table data)
+        local clean = self:Clean(data)
+        local json = "{}"
+        if clean ~= nil then json = _HttpService:JSONEncode(clean) end
+        _GameClient:Receive(kind, json, userId)
+    end
+
+    -- MSW 의 JSONEncode 는 안쪽에 빈 표가 있으면 오류를 낸다(Maker 에서 확인: LEA-3001 UnknownType).
+    -- 빈 가방, 빈 우편함처럼 빈 목록은 흔하므로, 보내기 전에 빈 표를 빼고 화면 쪽은 없는 값을 빈 목록으로 읽는다.
+    @ExecSpace("ServerOnly")
+    method any Clean(any value)
+        if type(value) ~= "table" then return value end
+        local out = {}
+        local count = 0
+        for key, item in pairs(value) do
+            local cleaned = self:Clean(item)
+            if cleaned ~= nil then
+                out[key] = cleaned
+                count = count + 1
+            end
+        end
+        if count == 0 then return nil end
+        return out
+    end
+
+    -- 백엔드의 답을 화면에 보낼 형태로 감싼다. 응답이 없으면 NETWORK, 업무 오류면 그 코드를 error 에 담는다.
+    @ExecSpace("ServerOnly")
+    method table Wrap(any res)
+        if res == nil then return { error = "NETWORK" } end
+        if res.error ~= nil then return { error = res.error } end
+        return { ok = true, data = res }
+    end
+
+    -- 요청의 고유 키. 백엔드가 준 시작값이 들어가므로 월드 서버를 다시 시작해도 예전 키와 겹치지 않는다.
+    -- 시작값이 없을 때(백엔드가 모르는 값이라고 답해 새로 받는 동안)는 만들지 않는다. 부르는 쪽이 먼저 확인한다.
+    @ExecSpace("ServerOnly")
+    method string NextKey(string userId)
+        self.Counter = self.Counter + 1
+        return _BackendClient.InstanceId .. "-" .. tostring(_BackendClient.Batcher.bootId) .. "-" .. userId .. "-" .. tostring(self.Counter)
+    end
+
+    -- 이 유저가 지금 백엔드 요청을 보낼 수 있는가. 몫을 다 썼으면 BUSY 로 답한다(응답 없음과 구분해 화면에 알려 준다).
+    @ExecSpace("ServerOnly")
+    method boolean Allowed(string userId, string kind, any character)
+        if character == nil then
+            self:Reply(userId, kind, { error = "NOT_READY" })
+            return false
+        end
+        if not _RequestBudgetLogic:allowsUser(_BackendClient.Budget, _BackendClient.Clock, character.id) then
+            self:Reply(userId, kind, { error = "BUSY" })
+            return false
+        end
+        return true
+    end
+
+    -- ---------- 캐릭터의 지금 값 ----------
+    -- 캐릭터의 전체 값(메소, 가방, 장비, 스킬, 퀘스트)은 로그인할 때 한 번 받아 월드 서버의 메모리(character.state)에 둔다.
+    -- 그 뒤로는 백엔드가 바뀐 결과를 답으로 줄 때마다 통째로 바꾸고, 사냥 보상은 저장이 확인되면 더한다.
+    -- 화면에 보이는 값 = 저장된 값 + 아직 저장을 확인받지 못한 양. 화면이 백엔드에 다시 묻는 요청은 없다.
+    --
+    -- 보상을 보내는 중에 받은 값에는 그 보상이 들어 있을 수도, 아닐 수도 있다. 그럴 때만 dirty 로 표시하고, 전송이 끝난 뒤 한 번 다시 받는다.
+
+    @ExecSpace("ServerOnly")
+    method any PlayerOf(string userId)
+        local player = _UserService:GetUserEntityByUserId(userId)
+        if not isvalid(player) or player.PlayerCharacter == nil then return nil end
+        return player
+    end
+
+    -- 로그인이 끝남. clean: 응답을 기다리는 동안 저장된 묶음이 없었는가(나갔다가 바로 돌아오면 있을 수 있다).
+    @ExecSpace("ServerOnly")
+    method void Joined(string userId, boolean clean)
+        local character = self:CharacterOf(userId)
+        character.acks = 0
+        character.dirty = not clean or _GrantBatcherLogic:isSending(_BackendClient.Batcher, character.id)
+    end
+
+    -- 백엔드가 준 새 값으로 바꾼다. acks 는 요청을 보내기 전의 character.acks.
+    @ExecSpace("ServerOnly")
+    method void Adopt(string userId, any character, table state, integer acks)
+        if self:CharacterOf(userId) ~= character then return end   -- 기다리는 동안 나갔거나 다시 들어왔다.
+        local before = character.level
+        character.state = state
+        character.level = state.level
+        character.exp = state.exp
+        _ExpLogic:add(character, _GrantBatcherLogic:unsentExp(_BackendClient.Batcher, character.id))
+        character.dirty = character.acks ~= acks or _GrantBatcherLogic:isSending(_BackendClient.Batcher, character.id)
+        character.changed = true
+        local player = self:PlayerOf(userId)
+        if player == nil or character.applied ~= true then return end
+        if character.level > before then
+            player.PlayerCharacter:LevelUp()
+        else
+            player.PlayerCharacter:Apply(character, false)
+        end
+    end
+
+    -- 보상 묶음의 저장이 확인됨. 메모리의 값에 더한다. 장비는 번호와 능력치를 백엔드가 정하므로 다시 받는다.
+    @ExecSpace("ServerOnly")
+    method void Saved(table grants, table res)
+        local online = {}
+        local users = {}
+        for _, session in ipairs(_PlayerRegistryLogic:sessions(_BackendClient.Registry)) do
+            local character = self:CharacterOf(session.userId)
+            online[character.id] = character
+            users[character.id] = session.userId
+        end
+        -- 한도 때문에 받지 못한 것을 알려 준다. 장비는 줍기 전에 막지만(DropManager), 저장되기 전에 상점이나 우편으로 자리가 찰 수 있다.
+        for _, capped in ipairs(res.itemCapped or {}) do
+            if users[capped.characterId] ~= nil then self:Reply(users[capped.characterId], "capped", { code = capped.itemCode }) end
+        end
+        for _, characterId in ipairs(res.mesoCapped or {}) do
+            if users[characterId] ~= nil then self:Reply(users[characterId], "capped", { meso = true }) end
+        end
+        -- 한도에 걸려 일부만 들어간 묶음은 더하지 않고 다시 받는다.
+        local partial = #(res.mesoCapped or {}) + #(res.itemCapped or {}) + #(res.skipped or {}) > 0
+        local seen = {}
+        for _, grant in ipairs(grants) do
+            local character = online[grant.characterId]
+            if character ~= nil then
+                if seen[character.id] == nil then
+                    seen[character.id] = true
+                    character.acks = (character.acks or 0) + 1
+                    character.changed = true
+                    if partial then character.dirty = true end
+                end
+                character.state.meso = character.state.meso + (grant.meso or 0)
+                if grant.itemCode ~= nil then
+                    if math.floor(grant.itemCode / 1000000) == 1 then
+                        character.dirty = true
+                    else
+                        self:AddTo(character.state, grant.itemCode, (grant.quantity or 0) - (grant.used or 0))
+                    end
+                end
+            end
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void AddTo(table state, integer itemCode, integer quantity)
+        if state.inventory == nil then state.inventory = {} end
+        for _, item in ipairs(state.inventory) do
+            if item.item_code == itemCode then
+                item.quantity = math.max(item.quantity + quantity, 0)
+                return
+            end
+        end
+        if quantity > 0 then table.insert(state.inventory, { item_code = itemCode, quantity = quantity }) end
+    end
+
+    -- 저장된 레벨에 맞춰 레벨과 경험치가 고쳐졌다(다른 채널에서 늦게 저장된 경험치 등).
+    @ExecSpace("ServerOnly")
+    method void Refresh(any character)
+        character.changed = true
+        for _, session in ipairs(_PlayerRegistryLogic:sessions(_BackendClient.Registry)) do
+            if self:CharacterOf(session.userId) == character and character.applied == true then
+                local player = self:PlayerOf(session.userId)
+                if player ~= nil then player.PlayerCharacter:Apply(character, false) end
+            end
+        end
+    end
+
+    -- 사냥이나 줍기로 무언가를 얻었다.
+    @ExecSpace("ServerOnly")
+    method void Gained(string userId, any character, integer levels, integer exp)
+        character.changed = true
+        if exp > 0 then self:Reply(userId, "gained", { exp = exp }) end
+        local player = self:PlayerOf(userId)
+        if player == nil or character.applied ~= true then return end
+        if levels > 0 then
+            player.PlayerCharacter:LevelUp()
+        else
+            player.PlayerCharacter:Progress()
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void OnUpdate(number delta)
+        self.Wait = self.Wait + delta
+        if self.Wait < 0.2 or _BackendClient.Registry == nil then return end
+        self.Wait = 0
+        for _, session in ipairs(_PlayerRegistryLogic:sessions(_BackendClient.Registry)) do
+            local character = self:CharacterOf(session.userId)
+            local player = self:PlayerOf(session.userId)
+            if player ~= nil and character.applied ~= true and player.PlayerCharacter.Vitals ~= nil then
+                character.applied = true
+                character.changed = true
+                player.PlayerCharacter:Apply(character, true)
+            end
+            if character.changed == true and character.applied == true then
+                character.changed = false
+                self:Reply(session.userId, "state", self:View(character))
+            end
+            if character.dirty == true and character.busy ~= true and _BackendClient.Clock >= (character.fetchAt or 0)
+                and not _GrantBatcherLogic:isSending(_BackendClient.Batcher, character.id) and _BackendClient:CanSend() then
+                self:Refetch(session.userId, character)
+                return   -- 기다리는 동안 목록이 바뀌었을 수 있다. 나머지는 다음 차례에 한다.
+            end
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Refetch(string userId, any character)
+        character.busy = true
+        character.fetchAt = _BackendClient.Clock + 2
+        local acks = character.acks
+        local res = _BackendClient:Get("/v1/characters/" .. tostring(character.id), nil)
+        character.busy = false
+        if res ~= nil and res.error == nil then self:Adopt(userId, character, res, acks) end
+    end
+
+    -- 화면에 보낼 캐릭터 전체.
+    @ExecSpace("ServerOnly")
+    method table View(any character)
+        local state = character.state
+        local batcher = _BackendClient.Batcher
+        local unsent = _GrantBatcherLogic:unsentItems(batcher, character.id)
+        local items = {}
+        for _, item in ipairs(state.inventory or {}) do
+            local quantity = item.quantity + (unsent[item.item_code] or 0)
+            unsent[item.item_code] = nil
+            if quantity > 0 then table.insert(items, { item_code = item.item_code, quantity = quantity }) end
+        end
+        for code, quantity in pairs(unsent) do
+            if quantity > 0 and math.floor(code / 1000000) ~= 1 then table.insert(items, { item_code = code, quantity = quantity }) end
+        end
+        table.sort(items, function(a, b) return a.item_code < b.item_code end)
+        return { ok = true, id = character.id, level = character.level, exp = character.exp, need = _ExpLogic:required(character.level),
+            meso = state.meso + _GrantBatcherLogic:unsentMeso(batcher, character.id), inventory = items, equipment = state.equipment,
+            skills = state.skills, quests = state.quests, job = state.job or 0, restricted = state.restricted,
+            sp = _PlayerStatsLogic:skillPoints(state.job or 0, character.level, state.skills or {}),
+            unsent = _GrantBatcherLogic:unsent(batcher), channel = _BackendClient.Channel, debug = self.DebugActions }
+    end
+
+    @ExecSpace("ServerOnly")
+    method integer Have(any character, integer itemCode)
+        local quantity = _GrantBatcherLogic:unsentItems(_BackendClient.Batcher, character.id)[itemCode] or 0
+        for _, item in ipairs(character.state.inventory or {}) do
+            if item.item_code == itemCode then quantity = quantity + item.quantity end
+        end
+        return quantity
+    end
+
+    -- 장비를 더 가질 수 없는가. 아직 저장되지 않은 장비도 센다. 마지막 검사는 백엔드가 한다.
+    @ExecSpace("ServerOnly")
+    method boolean EquipmentFull(any character)
+        local count = #(character.state.equipment or {})
+        for code, quantity in pairs(_GrantBatcherLogic:unsentItems(_BackendClient.Batcher, character.id)) do
+            if math.floor(code / 1000000) == 1 then count = count + quantity end
+        end
+        return count >= _GameData.MaxEquipment
+    end
+
+    -- 화면이 준비되었거나 다시 맞추고 싶을 때. 메모리에서 답하므로 백엔드 요청을 쓰지 않는다.
+    @ExecSpace("Server")
+    method void RequestState()
+        local character = self:CharacterOf(senderUserId)
+        if character == nil then
+            self:Reply(senderUserId, "state", { error = "NOT_READY" })
+            return
+        end
+        character.changed = true
+    end
+
+    -- ---------- 캐릭터를 바꾸는 요청 ----------
+    -- 장비, 상점, 퀘스트, 전직, 스킬, 거래소 등록과 구매가 모두 이 길을 탄다. 한 유저의 요청은 한 번에 하나씩만 처리한다.
+    -- 겹치면 늦게 도착한 앞 요청의 답이 뒤 요청의 결과를 덮어쓰고, 등록 버튼을 두 번 누르면 매물이 두 개 올라간다.
+    -- 응답이 없으면 같은 키로 한 번 더 보낸다. 백엔드가 이미 처리했으면 처음 결과를 다시 준다.
+    -- what: 요청의 내용을 구분하는 이름(거래소). 두 번 다 응답이 없으면 이 이름과 함께 키를 남겨 두고, 1분 안에 같은 내용을 다시 누르면 그 키를 다시 쓴다.
+    --   그러면 처음 요청이 사실은 처리됐더라도 매물이 두 개 올라가거나, 산 물건이 '이미 팔림'으로 보이지 않는다. nil 이면 남기지 않는다.
+    -- 반환: { out, res, retried, acks }. 보내지 않았으면 이유를 화면에 알리고 nil.
+    @ExecSpace("ServerOnly")
+    method any Send(string userId, string kind, any character, string url, table body, any what)
+        if not self:Allowed(userId, kind, character) then return nil end
+        if character.queued == true then
+            self:Reply(userId, kind, { error = "BUSY" })
+            return nil
+        end
+        character.queued = true
+        for i = 1, 50 do
+            if character.busy ~= true then break end
+            wait(0.1)
+        end
+        if character.busy == true then
+            -- 앞 요청(값을 다시 받는 중)이 아직 끝나지 않았다. 그대로 보내면 늦게 온 앞의 답이 새 결과를 덮는다.
+            character.queued = false
+            self:Reply(userId, kind, { error = "BUSY" })
+            return nil
+        end
+        character.busy = true
+        _BackendClient:Flush(character.id)
+        if _BackendClient.Batcher.bootId == nil then
+            character.busy = false
+            character.queued = false
+            self:Reply(userId, kind, { error = "NOT_READY" })
+            return nil
+        end
+        local acks = character.acks
+        local key = nil
+        if what ~= nil and character.unsure ~= nil and character.unsure.what == what and _BackendClient.Clock < character.unsure.untilTime then
+            key = character.unsure.key
+        else
+            key = self:NextKey(userId)
+        end
+        local res = _BackendClient:Post(url, body, key, character.id)
+        local retried = res == nil
+        if retried then res = _BackendClient:Post(url, body, key, character.id) end
+        character.unsure = nil
+        if what ~= nil and res == nil then character.unsure = { what = what, key = key, untilTime = _BackendClient.Clock + 60 } end
+        character.busy = false
+        character.queued = false
+        return { out = self:Wrap(res), res = res, retried = retried, acks = acks }
+    end
+
+    @ExecSpace("ServerOnly")
+    method any Change(string userId, string kind, string path, table body)
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, kind, { error = "NOT_READY" })
+            return nil
+        end
+        local sent = self:Send(userId, kind, character, "/v1/characters/" .. tostring(character.id) .. path, body, nil)
+        if sent == nil then return nil end
+        local out = sent.out
+        if out.error == nil then
+            local state = sent.res
+            if state.state ~= nil then state = state.state end
+            self:Adopt(userId, character, state, sent.acks)
+        elseif out.error == "NETWORK" or sent.retried then
+            -- 됐는지 모른다. 첫 요청이 처리되고 응답만 유실됐으면 다시 보낸 답이 '이미 완료'일 수 있다. 저장된 값을 다시 받는다.
+            character.dirty = true
+        end
+        self:Reply(userId, kind, { ok = out.ok, error = out.error, success = out.ok and sent.res.success })
+        return out
+    end
+
+    -- 거래소 등록과 구매. 답에는 캐릭터 전체가 들어 있지 않으므로 끝난 뒤 한 번 다시 받는다(Touch).
+    @ExecSpace("ServerOnly")
+    method void Trade(string userId, string kind, any character, string url, table body, string what)
+        local sent = self:Send(userId, kind, character, url, body, what)
+        if sent == nil then return end
+        -- 응답을 못 받았으면 됐을 수도 있으므로 그때도 버린다.
+        if sent.out.error == nil or sent.out.error == "NETWORK" then self:Forget() end
+        self:Touch(character)
+        self:Reply(userId, kind, sent.out)
+    end
+
+    -- 이 역할의 NPC 가 가까이 있을 때만 받는다. 가격과 조건은 백엔드가 검사하고, 여기서는 사냥터에서 상점을 여는 것만 막는다.
+    @ExecSpace("ServerOnly")
+    method boolean AtNpc(string userId, string kind, string role)
+        if _WorldFx:NearNpc(self:PlayerOf(userId), role) then return true end
+        self:Reply(userId, kind, { error = "TOO_FAR" })
+        return false
+    end
+
+    @ExecSpace("Server")
+    method void RequestEquip(integer equipId)
+        self:Change(senderUserId, "equip", "/equip", { equipId = equipId })
+    end
+
+    @ExecSpace("Server")
+    method void RequestUnequip(integer equipId)
+        self:Change(senderUserId, "unequip", "/unequip", { equipId = equipId })
+    end
+
+    @ExecSpace("Server")
+    method void RequestEnhance(integer equipId, integer scrollCode)
+        local userId = senderUserId
+        local out = self:Change(userId, "enhance", "/enhance", { equipId = equipId, scrollCode = scrollCode })
+        if out == nil or out.error ~= nil then return end
+        if out.data.success then
+            _WorldFx:SoundTo(userId, "enchantSuccess")
+        else
+            _WorldFx:SoundTo(userId, "enchantFail")
+        end
+    end
+
+    @ExecSpace("Server")
+    method void RequestShopBuy(integer itemCode, integer quantity)
+        local userId = senderUserId
+        if self:AtNpc(userId, "shopbuy", "shop") then self:Change(userId, "shopbuy", "/shop/buy", { itemCode = itemCode, quantity = quantity }) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestShopSell(integer itemCode, integer quantity)
+        local userId = senderUserId
+        if self:AtNpc(userId, "shopsell", "shop") then self:Change(userId, "shopsell", "/shop/sell", { itemCode = itemCode, quantity = quantity }) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestShopSellEquip(integer equipId)
+        local userId = senderUserId
+        if self:AtNpc(userId, "shopsell", "shop") then self:Change(userId, "shopsell", "/shop/sell", { equipId = equipId }) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestQuestAccept(integer questId)
+        local userId = senderUserId
+        if self:AtNpc(userId, "questaccept", "quest") then self:Change(userId, "questaccept", "/quests/" .. tostring(questId) .. "/accept", { questId = questId }) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestQuestComplete(integer questId)
+        local userId = senderUserId
+        if not self:AtNpc(userId, "questdone", "quest") then return end
+        local out = self:Change(userId, "questdone", "/quests/" .. tostring(questId) .. "/complete", { questId = questId })
+        if out ~= nil and out.error == nil then _WorldFx:SoundTo(userId, "questClear") end
+    end
+
+    @ExecSpace("Server")
+    method void RequestJob()
+        local userId = senderUserId
+        if self:AtNpc(userId, "job", "job") then self:Change(userId, "job", "/job", { job = 100 }) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestSkillUp(integer skillCode)
+        self:Change(senderUserId, "skillup", "/skills", { skillCode = skillCode })
+    end
+
+    -- ---------- 맵에서 하는 행동 (백엔드 요청 없음) ----------
+
+    @ExecSpace("Server")
+    method void RequestAttack(integer skillCode, boolean left)
+        local player = self:PlayerOf(senderUserId)
+        if player ~= nil then player.PlayerCharacter:UseSkill(skillCode, left) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestPickUp()
+        local userId = senderUserId
+        local player = self:PlayerOf(userId)
+        if player == nil or self:CharacterOf(userId) == nil or not player.PlayerCharacter:IsAlive() then return end
+        _DropManager:PickUp(userId, player)
+    end
+
+    @ExecSpace("Server")
+    method void RequestUseItem(integer itemCode)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        local player = self:PlayerOf(userId)
+        local item = _GameData:Item(itemCode)
+        if character == nil or player == nil or item == nil or (item.hp == nil and item.mp == nil) then return end
+        if self:Have(character, itemCode) <= 0 then
+            self:Reply(userId, "useitem", { error = "INSUFFICIENT_ITEM" })
+            return
+        end
+        if not player.PlayerCharacter:Drink(item) then return end   -- 이미 가득하거나 쓰러져 있다. 쓰지 않는다.
+        _BackendClient:NoteUsed(character.id, itemCode)
+        character.changed = true
+        _WorldFx:SoundTo(userId, "useItem")
+    end
+
+    @ExecSpace("Server")
+    method void RequestRevive()
+        local player = self:PlayerOf(senderUserId)
+        if player ~= nil then player.PlayerCharacter:Revive() end
+    end
+
+    @ExecSpace("Server")
+    method void RequestPortal()
+        local userId = senderUserId
+        local player = self:PlayerOf(userId)
+        if player == nil or not player.PlayerCharacter:IsAlive() then return end
+        local portal = _WorldFx:NearPortal(player)
+        if portal == nil then return end
+        _WorldFx:SoundTo(userId, "portal")
+        _TeleportService:TeleportToMapPosition(player, Vector3(portal.TargetX, portal.TargetY, 0), portal.TargetMap)
+    end
+
+    -- 시험용: 몬스터 한 마리를 잡은 것으로 처리한다. 드롭 판정과 보상 모으기는 실제 사냥과 같은 길을 탄다.
+    @ExecSpace("Server")
+    method void RequestHunt()
+        local userId = senderUserId
+        if not self.DebugActions or self:CharacterOf(userId) == nil then return end
+        local dropTable = { meso = { chance = 0.8, min = 20, max = 60 },
+            items = { { code = 2000000, chance = 0.5, min = 1, max = 1 }, { code = 2000003, chance = 0.3, min = 1, max = 1 } } }
+        local drops = _DropLogic:roll(dropTable, function() return math.random() end, nil)
+        _BackendClient:RewardKill(userId, self.HuntExp, drops)
+        self:Reply(userId, "hunt", { ok = true, exp = self.HuntExp, meso = drops.meso, items = drops.items })
+    end
+
+    -- 시험용: 보스를 한 대 때린 것으로 처리한다.
+    @ExecSpace("Server")
+    method void RequestBossHit()
+        local userId = senderUserId
+        if not self.DebugActions or self:CharacterOf(userId) == nil then return end
+        local damage = math.random(50, 150)
+        _BackendClient:ReportBossDamage(userId, self.BossId, self.BossSeason, damage)
+        self:Reply(userId, "bosshit", { ok = true, damage = damage })
+    end
+
+    -- 거래소와 우편의 답에는 캐릭터 전체가 들어 있지 않으므로 한 번 다시 받는다.
+    @ExecSpace("ServerOnly")
+    method void Touch(any character)
+        character.dirty = true
+        character.fetchAt = 0
+    end
+
+    @ExecSpace("Server")
+    method void RequestMarket(integer itemCode)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, "market", { error = "NOT_READY" })
+            return
+        end
+        local res = self:Fetch(character, "market:" .. tostring(itemCode), self.MarketSeconds,
+            "/v1/market/listings?region=" .. _BackendClient.Region .. "&itemCode=" .. tostring(itemCode) .. "&limit=8")
+        self:Reply(userId, "market", { ok = res.ok, error = res.error, data = res.data, itemCode = itemCode, me = character.id })
+    end
+
+    -- 최근 거래와 가격 요약. 누가 열어도 같은 내용이라 거래소 목록처럼 기억해 두고 나눠 준다.
+    @ExecSpace("Server")
+    method void RequestHistory(integer itemCode)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, "history", { error = "NOT_READY" })
+            return
+        end
+        local res = self:Fetch(character, "history:" .. tostring(itemCode), self.HistorySeconds,
+            "/v1/market/history?region=" .. _BackendClient.Region .. "&itemCode=" .. tostring(itemCode) .. "&limit=12")
+        self:Reply(userId, "history", { ok = res.ok, error = res.error, data = res.data, itemCode = itemCode })
+    end
+
+    -- 내가 올린 매물과 끝난 거래. 나만 보는 내용이므로 기억해 두지 않는다.
+    @ExecSpace("Server")
+    method void RequestTrades()
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if not self:Allowed(userId, "trades", character) then return end
+        self:Reply(userId, "trades", self:Wrap(_BackendClient:Get("/v1/characters/" .. tostring(character.id) .. "/trades?limit=8", character.id)))
+    end
+
+    @ExecSpace("Server")
+    method void RequestSell(integer itemCode, integer quantity, integer unitPrice)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, "sell", { error = "NOT_READY" })
+            return
+        end
+        self:Trade(userId, "sell", character, "/v1/market/listings", { sellerId = character.id, itemCode = itemCode, quantity = quantity, unitPrice = unitPrice },
+            "sell:" .. tostring(itemCode) .. ":" .. tostring(quantity) .. ":" .. tostring(unitPrice))
+    end
+
+    @ExecSpace("Server")
+    method void RequestBuy(integer listingId)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, "buy", { error = "NOT_READY" })
+            return
+        end
+        self:Trade(userId, "buy", character, "/v1/market/listings/" .. tostring(listingId) .. "/buy", { buyerId = character.id }, "buy:" .. tostring(listingId))
+    end
+
+    @ExecSpace("Server")
+    method void RequestCancel(integer listingId)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if not self:Allowed(userId, "cancel", character) then return end
+        local res = _BackendClient:Post("/v1/market/listings/" .. tostring(listingId) .. "/cancel", { sellerId = character.id }, nil, character.id)
+        local out = self:Wrap(res)
+        if out.error == nil or out.error == "NETWORK" then self:Forget() end
+        out.listingId = listingId
+        self:Touch(character)
+        self:Reply(userId, "cancel", out)
+    end
+
+    @ExecSpace("Server")
+    method void RequestMails()
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if not self:Allowed(userId, "mails", character) then return end
+        self:Reply(userId, "mails", self:Wrap(_BackendClient:Get("/v1/characters/" .. tostring(character.id) .. "/mails?limit=8", character.id)))
+    end
+
+    @ExecSpace("Server")
+    method void RequestClaim(integer mailId)
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if not self:Allowed(userId, "claim", character) then return end
+        local res = _BackendClient:Post("/v1/mails/" .. tostring(mailId) .. "/claim", { characterId = character.id }, nil, character.id)
+        local out = self:Wrap(res)
+        out.mailId = mailId
+        self:Touch(character)
+        self:Reply(userId, "claim", out)
+    end
+
+    -- 레벨 순위(지역)와 내 순위, 보스 데미지 순위를 한 번에 보낸다.
+    @ExecSpace("Server")
+    method void RequestRanking()
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, "ranking", { error = "NOT_READY" })
+            return
+        end
+        local region = _BackendClient.Region
+        local levels = self:Fetch(character, "levels", self.RankingSeconds, "/v1/rankings/level/" .. region .. "?limit=8")
+        if levels.error ~= nil then
+            self:Reply(userId, "ranking", { error = levels.error })
+            return
+        end
+        local out = { ok = true, levels = levels.data, me = character.id }
+        -- 내가 위 목록에 있으면 순위를 이미 안다. 없을 때만 따로 묻는다.
+        for _, entry in ipairs(levels.data or {}) do
+            if entry.characterId == character.id then out.myRank = entry.rank end
+        end
+        if out.myRank == nil then
+            local mine = self:Fetch(character, "rank:" .. tostring(character.id), self.RankingSeconds, "/v1/rankings/level/" .. region .. "/characters/" .. tostring(character.id))
+            if mine.error == nil and mine.data ~= nil then out.myRank = mine.data.rank end
+        end
+        local boss = self:Fetch(character, "boss", self.RankingSeconds,
+            "/v1/bosses/" .. tostring(self.BossId) .. "/ranking?region=" .. region .. "&season=" .. self.BossSeason .. "&limit=8")
+        if boss.error == nil then out.boss = boss.data end
+        self:Reply(userId, "ranking", out)
+    end
+
+    @ExecSpace("Server")
+    method void RequestChannels()
+        local userId = senderUserId
+        local character = self:CharacterOf(userId)
+        if character == nil then
+            self:Reply(userId, "channels", { error = "NOT_READY" })
+            return
+        end
+        local res = self:Fetch(character, "channels", self.ChannelSeconds, "/v1/regions/" .. _BackendClient.Region .. "/channels")
+        self:Reply(userId, "channels", { ok = res.ok, error = res.error, data = res.data, channel = _BackendClient.Channel })
+    end
+
+end

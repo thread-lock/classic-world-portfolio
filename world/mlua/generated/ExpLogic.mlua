@@ -1,0 +1,49 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/exp.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script ExpLogic extends Logic
+
+    property number MAX_LEVEL = 200
+
+    method any required(any level)
+      return math.floor(15 * level ^ 2.2) + 10
+    end
+
+    method any add(any char, any amount)
+      local gained = 0
+      if char.level >= self.MAX_LEVEL then
+        char.exp = 0
+        return 0
+      end
+      char.exp = char.exp + amount
+      while char.level < self.MAX_LEVEL and char.exp >= self:required(char.level) do
+        char.exp = char.exp - self:required(char.level)
+        char.level = char.level + 1
+        gained = gained + 1
+      end
+      if char.level >= self.MAX_LEVEL then char.exp = 0 end
+      return gained
+    end
+
+    method any partyShare(any members, any totalExp, any monsterLevel, any maxLevelGap)
+      maxLevelGap = maxLevelGap or 20
+      local eligible, sumLevel = {}, 0
+      for _, mem in ipairs(members) do
+        if mem.level >= monsterLevel - maxLevelGap then
+          eligible[#eligible + 1] = mem
+          sumLevel = sumLevel + mem.level
+        end
+      end
+      local shares = {}
+      if #eligible == 0 then return shares end
+      local pool = totalExp * (1 + 0.05 * (#eligible - 1))
+      for _, mem in ipairs(eligible) do
+        local share = math.floor(pool * mem.level / sumLevel)
+        if share < 1 then share = 1 end
+        shares[mem.id] = share
+      end
+      return shares
+    end
+
+end

@@ -1,0 +1,30 @@
+-- 말을 걸 수 있는 NPC. 역할(상점, 전직, 퀘스트)만 정하면 대화 내용은 화면(GameClient)이 게임 데이터에서 만든다.
+@Component
+script NpcTalk extends Component
+
+    @Sync
+    property string Role = ""
+    @Sync
+    property string NpcName = ""
+
+    method void OnBeginPlay()
+        if self:IsServer() then
+            _WorldFx:AddNpc(self.Entity)
+        else
+            _GameClient:AddNpc(self.Entity)
+        end
+    end
+
+    method boolean IsNear(Entity player)
+        local a = self.Entity.TransformComponent.WorldPosition
+        local b = player.TransformComponent.WorldPosition
+        return player.CurrentMapName == self.Entity.CurrentMapName and math.abs(a.x - b.x) <= 2 and math.abs(a.y - b.y) <= 1.5
+    end
+
+    @ExecSpace("ClientOnly")
+    @EventSender("Self")
+    handler HandleTouchEvent(TouchEvent event)
+        _GameClient:TalkTo(self.Entity)
+    end
+
+end

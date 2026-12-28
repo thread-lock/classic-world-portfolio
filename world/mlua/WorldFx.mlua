@@ -1,0 +1,82 @@
+-- 효과와 소리, 그리고 맵마다 어떤 몬스터가 있는지의 목록. 서버에서만 부른다.
+@Logic
+script WorldFx extends Logic
+
+    property any Monsters = nil
+    property any Portals = nil
+    property any Npcs = nil
+
+    @ExecSpace("ServerOnly")
+    method void AddMonster(Entity monster)
+        if self.Monsters == nil then self.Monsters = {} end
+        table.insert(self.Monsters, monster)
+    end
+
+    @ExecSpace("ServerOnly")
+    method void AddPortal(Entity portal)
+        if self.Portals == nil then self.Portals = {} end
+        table.insert(self.Portals, portal)
+    end
+
+    @ExecSpace("ServerOnly")
+    method void AddNpc(Entity npc)
+        if self.Npcs == nil then self.Npcs = {} end
+        table.insert(self.Npcs, npc)
+    end
+
+    @ExecSpace("ServerOnly")
+    method any NearPortal(Entity player)
+        for _, portal in ipairs(self.Portals or {}) do
+            if isvalid(portal) and portal.MapPortal:IsNear(player) then return portal.MapPortal end
+        end
+        return nil
+    end
+
+    @ExecSpace("ServerOnly")
+    method boolean NearNpc(any player, string role)
+        if player == nil then return false end
+        for _, npc in ipairs(self.Npcs or {}) do
+            if isvalid(npc) and npc.NpcTalk.Role == role and npc.NpcTalk:IsNear(player) then return true end
+        end
+        return false
+    end
+
+    -- 같은 맵에 있는 유저에게만 소리를 들려준다.
+    @ExecSpace("ServerOnly")
+    method void Sound(string mapName, string id, number volume)
+        if id == nil or id == "" then return end
+        for _, player in pairs(_UserService:GetUsersByMapName(mapName)) do
+            if isvalid(player) and player.PlayerComponent ~= nil then
+                _SoundService:PlaySound(id, volume, player.PlayerComponent.UserId)
+            end
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void SoundTo(string userId, string name)
+        local id = _GameData:Asset(name)
+        if id ~= nil then _SoundService:PlaySound(id, 0.8, userId) end
+    end
+
+    -- 이 자리에서 때릴 수 있는 살아 있는 몬스터를 가까운 것부터 max 마리까지 고른다.
+    -- 돌려주는 값은 { [엔티티 번호] = true }. 공격 상자 안에 여럿이 있어도 고른 것만 맞는다(BattleAttack).
+    @ExecSpace("ServerOnly")
+    method table PickTargets(string mapName, number x, number y, number width, number height, integer max)
+        local found = {}
+        for _, monster in ipairs(self.Monsters or {}) do
+            if isvalid(monster) and monster.CurrentMapName == mapName and monster.MonsterBrain:IsAlive() then
+                local pos = monster.TransformComponent.WorldPosition
+                local half = monster.MonsterBrain.BodyWidth / 2
+                local dx = math.abs(pos.x - x)
+                if dx <= width / 2 + half and math.abs(pos.y - y) <= height then
+                    table.insert(found, { id = monster.Id, dx = dx })
+                end
+            end
+        end
+        table.sort(found, function(a, b) return a.dx < b.dx end)
+        local chosen = {}
+        for i = 1, math.min(max, #found) do chosen[found[i].id] = true end
+        return chosen
+    end
+
+end

@@ -1,0 +1,107 @@
+-- 파티. 규칙은 generated/PartyLogic.mlua 에 있고(원본 world/logic/party.lua, 테스트 있음), 여기서는 유저에게 알리는 일만 한다.
+@Logic
+script PartyManager extends Logic
+
+    property any Book = nil
+
+    @ExecSpace("ServerOnly")
+    method void OnBeginPlay()
+        self.Book = _PartyLogic:new()
+    end
+
+    -- 파티원의 유저 번호 목록(자기 자신 포함). 파티가 없으면 자기 자신만.
+    @ExecSpace("ServerOnly")
+    method table MembersOf(string userId)
+        local party = _PartyLogic:of(self.Book, userId)
+        if party == nil then return { userId } end
+        return party.members
+    end
+
+    @ExecSpace("ServerOnly")
+    method table FriendsOf(string userId)
+        return _PartyLogic:friends(self.Book, userId)
+    end
+
+    -- 파티 창에 보여 줄 내용. 파티원의 HP 와 레벨, 같은 채널에서 초대할 수 있는 사람.
+    @ExecSpace("ServerOnly")
+    method table View(string userId)
+        local out = { ok = true, me = userId, members = {}, others = {} }
+        local party = _PartyLogic:of(self.Book, userId)
+        if party ~= nil then
+            out.leader = party.leader
+            for _, id in ipairs(party.members) do table.insert(out.members, self:Card(id)) end
+        end
+        for id, entity in pairs(_UserService.UserEntities) do
+            if id ~= userId and isvalid(entity) and _PartyLogic:of(self.Book, id) == nil and #out.others < 6 then
+                table.insert(out.others, self:Card(id))
+            end
+        end
+        return out
+    end
+
+    @ExecSpace("ServerOnly")
+    method table Card(string userId)
+        local card = { id = userId, name = _BackendClient:NicknameOf(userId), level = 0, hp = 0, maxHp = 1 }
+        local entity = _UserService:GetUserEntityByUserId(userId)
+        if isvalid(entity) and entity.PlayerCharacter ~= nil then
+            card.level = entity.PlayerCharacter.Level
+            card.hp = entity.PlayerCharacter.Hp
+            card.maxHp = entity.PlayerCharacter.MaxHp
+            card.map = entity.CurrentMapName
+        end
+        return card
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Tell(table userIds)
+        for _, userId in ipairs(userIds) do _GameServer:Reply(userId, "party", self:View(userId)) end
+    end
+
+    @ExecSpace("Server")
+    method void RequestParty()
+        _GameServer:Reply(senderUserId, "party", self:View(senderUserId))
+    end
+
+    @ExecSpace("Server")
+    method void RequestInvite(string toId)
+        local userId = senderUserId
+        if not isvalid(_UserService:GetUserEntityByUserId(toId)) then
+            _GameServer:Reply(userId, "party", { error = "NOT_FOUND" })
+            return
+        end
+        local reason = _PartyLogic:invite(self.Book, userId, toId, _BackendClient.Clock)
+        if reason ~= nil then
+            _GameServer:Reply(userId, "party", { error = reason })
+            return
+        end
+        _GameServer:Reply(toId, "invited", { ok = true, name = _BackendClient:NicknameOf(userId) })
+        _GameServer:Reply(userId, "notice", { ok = true, text = _BackendClient:NicknameOf(toId) .. " 님을 파티에 초대했습니다." })
+    end
+
+    @ExecSpace("Server")
+    method void RequestAccept()
+        local userId = senderUserId
+        local reason = _PartyLogic:accept(self.Book, userId, _BackendClient.Clock)
+        if reason ~= nil then
+            _GameServer:Reply(userId, "party", { error = reason })
+            return
+        end
+        self:Tell(self:MembersOf(userId))
+    end
+
+    @ExecSpace("Server")
+    method void RequestLeave()
+        local userId = senderUserId
+        local rest = _PartyLogic:leave(self.Book, userId)
+        table.insert(rest, userId)
+        self:Tell(rest)
+    end
+
+    @ExecSpace("ServerOnly")
+    @EventSender("Service", "UserService")
+    handler HandleUserLeaveEvent(UserLeaveEvent event)
+        if self.Book == nil then return end
+        self:Tell(_PartyLogic:leave(self.Book, event.UserId))
+    end
+
+end

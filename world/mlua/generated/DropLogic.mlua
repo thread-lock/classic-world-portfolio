@@ -1,0 +1,30 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/drop.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script DropLogic extends Logic
+
+    method any randInt(any rng, any min, any max)
+      return min + math.floor(rng() * (max - min + 1))
+    end
+
+    method any roll(any dropTable, any rng, any opts)
+      local rate = (opts and opts.dropRate) or 1.0
+      local out = { meso = 0, items = {} }
+
+      local m = dropTable.meso
+      if m ~= nil and rng() < m.chance then
+        out.meso = self:randInt(rng, m.min, m.max)
+      end
+
+      for _, item in ipairs(dropTable.items or {}) do
+        local chance = item.chance * rate
+        if chance > 1 then chance = 1 end
+        if rng() < chance then
+          out.items[#out.items + 1] = { code = item.code, quantity = self:randInt(rng, item.min or 1, item.max or 1) }
+        end
+      end
+      return out
+    end
+
+end

@@ -1,0 +1,43 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/storage_budget.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script StorageBudgetLogic extends Logic
+
+    property number BYTES_PER_CREDIT = 4000
+
+    method any new(any perMinute)
+      return { perMinute = perMinute, spent = {}, blockedUntil = 0 }
+    end
+
+    method any cost(any bytes)
+      return math.max(1, math.ceil(bytes / self.BYTES_PER_CREDIT))
+    end
+
+    method any used(any s, any now)
+      local kept, sum = {}, 0
+      for _, e in ipairs(s.spent) do
+        if now - e.at < 60 then
+          kept[#kept + 1] = e
+          sum = sum + e.credits
+        end
+      end
+      s.spent = kept
+      return sum
+    end
+
+    method any allows(any s, any now, any credits)
+      if now < s.blockedUntil then return false end
+      local sum = self:used(s, now)
+      return sum == 0 or sum + credits <= s.perMinute
+    end
+
+    method void note(any s, any now, any credits)
+      s.spent[#s.spent + 1] = { at = now, credits = credits }
+    end
+
+    method void backoff(any s, any now, any seconds)
+      s.blockedUntil = now + seconds
+    end
+
+end

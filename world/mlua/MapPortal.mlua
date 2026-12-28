@@ -1,0 +1,21 @@
+-- 다른 맵으로 가는 포탈. 갈 곳은 맵을 조립할 때 정해 둔다(scripts/build-world.ts).
+-- 위쪽 화살표를 누르면 클라이언트가 가까운 포탈을 찾아 요청하고, 서버가 자기가 아는 위치로 다시 확인한 뒤 옮긴다.
+@Component
+script MapPortal extends Component
+
+    property string TargetMap = ""
+    property number TargetX = 0
+    property number TargetY = 0
+
+    @ExecSpace("ServerOnly")
+    method void OnBeginPlay()
+        _WorldFx:AddPortal(self.Entity)
+    end
+
+    method boolean IsNear(Entity player)
+        local a = self.Entity.TransformComponent.WorldPosition
+        local b = player.TransformComponent.WorldPosition
+        return player.CurrentMapName == self.Entity.CurrentMapName and math.abs(a.x - b.x) <= 0.5 and math.abs(a.y - b.y) <= 0.8
+    end
+
+end

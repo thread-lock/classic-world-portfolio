@@ -1,0 +1,53 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/ground_items.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script GroundItemsLogic extends Logic
+
+    property number OWNER_SECONDS = 15
+    property number LIFE_SECONDS = 120
+    property number REACH_X = 0.6
+    property number REACH_Y = 0.8
+
+    method any new()
+      return { items = {}, nextId = 0 }
+    end
+
+    method any add(any g, any item, any ownerId, any now)
+      g.nextId = g.nextId + 1
+      item.id = g.nextId
+      item.ownerId = ownerId
+      item.freeAt = now + self.OWNER_SECONDS
+      item.goneAt = now + self.LIFE_SECONDS
+      g.items[#g.items + 1] = item
+      return item
+    end
+
+    method any pick(any g, any who, any now)
+      local best, bestDist = nil, nil
+      for index, item in ipairs(g.items) do
+        local dx, dy = math.abs(item.x - who.x), math.abs(item.y - who.y)
+        local mine = item.ownerId == nil or item.ownerId == who.userId or now >= item.freeAt
+          or (who.friends ~= nil and who.friends[item.ownerId] == true)
+        if item.map == who.map and mine and now < item.goneAt and dx <= self.REACH_X and dy <= self.REACH_Y then
+          if who.noEquip == true and item.code ~= nil and math.floor(item.code / 1000000) == 1 then
+            who.skipped = true
+          elseif bestDist == nil or dx < bestDist then
+            best, bestDist = index, dx
+          end
+        end
+      end
+      if best == nil then return nil end
+      return table.remove(g.items, best)
+    end
+
+    method any expire(any g, any now)
+      local kept, gone = {}, {}
+      for _, item in ipairs(g.items) do
+        if now >= item.goneAt then gone[#gone + 1] = item else kept[#kept + 1] = item end
+      end
+      if #gone > 0 then g.items = kept end
+      return gone
+    end
+
+end

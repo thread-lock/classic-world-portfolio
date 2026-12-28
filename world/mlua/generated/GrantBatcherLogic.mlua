@@ -1,0 +1,276 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/grant_batcher.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script GrantBatcherLogic extends Logic
+
+    property number MAX_MESO = 10000000
+    property number MAX_EXP = 10000000
+    property number MAX_QUANTITY = 10000
+
+    method any new(any opts)
+      return {
+        instanceId = opts.instanceId,
+        bootId = opts.bootId,
+        flushInterval = opts.flushInterval or 5,
+        urgentInterval = opts.urgentInterval or 2,
+        maxBatch = opts.maxBatch or 200,
+        budgetPerMinute = opts.budgetPerMinute or 30,
+        pending = {},      -- 아직 묶지 않은 보상
+        merging = {},      -- 캐릭터와 아이템별로, pending 에서 더 합칠 수 있는 항목
+        inflight = nil,    -- 보냈지만 응답을 못 받은 묶음 { bootId, seq, batchId, grants }
+        legacy = {},       -- 재시작 전에 저장하지 못한 묶음 { old = true, bootId, seq, batchId, grants }. 예전 번호 그대로, 앞에서부터 하나씩 보낸다.
+        version = 0,       -- 저장되지 않은 보상의 내용이 바뀔 때마다 오른다. 적어 둔 기록이 최신인지 비교하는 데 쓴다.
+        seq = 0,
+        sinceFlush = 0,
+        sentTimes = {},    -- 최근 1분간 요청을 보낸 시각
+      }
+    end
+
+    method any keyOf(any grant)
+      return tostring(grant.characterId) .. ':' .. tostring(grant.itemCode)
+    end
+
+    method void add(any b, any grant)
+      local meso, exp, quantity, used = grant.meso or 0, grant.exp or 0, grant.quantity or 0, grant.used or 0
+      b.version = b.version + 1
+      local key = self:keyOf(grant)
+      local into = b.merging[key]
+      if into ~= nil and into.meso + meso <= self.MAX_MESO and into.exp + exp <= self.MAX_EXP
+        and into.quantity + quantity <= self.MAX_QUANTITY and into.used + used <= self.MAX_QUANTITY then
+        into.meso = into.meso + meso
+        into.exp = into.exp + exp
+        into.quantity = into.quantity + quantity
+        into.used = into.used + used
+        return
+      end
+      local entry = { characterId = grant.characterId, meso = meso, exp = exp, itemCode = grant.itemCode, quantity = quantity, used = used }
+      b.pending[#b.pending + 1] = entry
+      b.merging[key] = entry
+    end
+
+    method any usedInLastMinute(any b, any now)
+      local kept = {}
+      for _, t in ipairs(b.sentTimes) do
+        if now - t < 60 then kept[#kept + 1] = t end
+      end
+      b.sentTimes = kept
+      return #kept
+    end
+
+    method any tick(any b, any dt, any now, any urgent)
+      b.sinceFlush = b.sinceFlush + dt
+      local old = b.legacy[1]
+      if old == nil and b.bootId == nil then return nil end
+      local interval = b.flushInterval
+      if (urgent or old ~= nil or #b.pending > b.maxBatch) and b.urgentInterval < interval then interval = b.urgentInterval end
+      if b.sinceFlush < interval then return nil end
+      if self:usedInLastMinute(b, now) >= b.budgetPerMinute then return nil end
+
+      -- 재시작 전의 묶음이 남아 있으면 그것부터 보낸다. 예전 시작값의 번호라 지금 시작값이 없어도 보낼 수 있다.
+      if old ~= nil then
+        b.sinceFlush = 0
+        b.sentTimes[#b.sentTimes + 1] = now
+        return old
+      end
+
+      if b.inflight == nil then
+        if #b.pending == 0 then return nil end
+        local grants = {}
+        local n = math.min(#b.pending, b.maxBatch)
+        for i = 1, n do grants[i] = b.pending[i] end
+        local rest = {}
+        -- 묶음에 들어간 항목에는 더 합치지 않는다. 다시 보낼 때 내용이 달라지면 안 된다.
+        b.merging = {}
+        for i = n + 1, #b.pending do
+          rest[#rest + 1] = b.pending[i]
+          b.merging[self:keyOf(b.pending[i])] = b.pending[i]
+        end
+        b.pending = rest
+        b.seq = b.seq + 1
+        b.inflight = { seq = b.seq, grants = grants }
+        b.version = b.version + 1
+      end
+      -- 시작값을 새로 받았으면(forgetBoot) 남아 있던 묶음도 새 시작값의 번호로 보낸다. 순번은 그대로 이어 간다.
+      b.inflight.bootId = b.bootId
+      b.inflight.batchId = b.instanceId .. '-' .. b.bootId .. '-' .. b.inflight.seq
+      -- inflight 가 남아 있으면(이전 전송 실패) 새로 묶지 않고 같은 묶음을 같은 batchId 로 다시 보낸다.
+
+      b.sinceFlush = 0
+      b.sentTimes[#b.sentTimes + 1] = now
+      return b.inflight
+    end
+
+    method void ack(any b, any batchId)
+      if b.legacy[1] ~= nil and b.legacy[1].batchId == batchId then
+        table.remove(b.legacy, 1)
+        b.version = b.version + 1
+      elseif b.inflight ~= nil and b.inflight.batchId == batchId then
+        b.inflight = nil
+        b.version = b.version + 1
+      end
+    end
+
+    method any reject(any b, any batchId)
+      if b.legacy[1] ~= nil and b.legacy[1].batchId == batchId then
+        b.version = b.version + 1
+        return table.remove(b.legacy, 1)
+      end
+      if b.inflight ~= nil and b.inflight.batchId == batchId then
+        local dropped = b.inflight
+        b.inflight = nil
+        b.version = b.version + 1
+        return dropped
+      end
+      return nil
+    end
+
+    method void forgetBoot(any b)
+      b.bootId = nil
+    end
+
+    method any unsentCharacters(any b)
+      local set = {}
+      for _, g in ipairs(b.pending) do set[g.characterId] = true end
+      if b.inflight ~= nil then
+        for _, g in ipairs(b.inflight.grants) do set[g.characterId] = true end
+      end
+      for _, old in ipairs(b.legacy) do
+        for _, g in ipairs(old.grants) do set[g.characterId] = true end
+      end
+      return set
+    end
+
+    method any unsentExp(any b, any characterId)
+      local sum = 0
+      for _, g in ipairs(b.pending) do
+        if g.characterId == characterId then sum = sum + g.exp end
+      end
+      if b.inflight ~= nil then
+        for _, g in ipairs(b.inflight.grants) do
+          if g.characterId == characterId then sum = sum + g.exp end
+        end
+      end
+      for _, old in ipairs(b.legacy) do
+        for _, g in ipairs(old.grants) do
+          if g.characterId == characterId then sum = sum + (g.exp or 0) end
+        end
+      end
+      return sum
+    end
+
+    method any isSending(any b, any characterId)
+      local function has(grants)
+        for _, g in ipairs(grants) do
+          if g.characterId == characterId then return true end
+        end
+        return false
+      end
+      if b.inflight ~= nil and has(b.inflight.grants) then return true end
+      return b.legacy[1] ~= nil and has(b.legacy[1].grants)
+    end
+
+    method any unsentMeso(any b, any characterId)
+      local sum = 0
+      local function collect(grants)
+        for _, g in ipairs(grants) do
+          if g.characterId == characterId then sum = sum + (g.meso or 0) end
+        end
+      end
+      collect(b.pending)
+      if b.inflight ~= nil then collect(b.inflight.grants) end
+      for _, old in ipairs(b.legacy) do collect(old.grants) end
+      return sum
+    end
+
+    method any unsentItems(any b, any characterId)
+      local sum = {}
+      local function collect(grants)
+        for _, g in ipairs(grants) do
+          if g.characterId == characterId and g.itemCode ~= nil then
+            sum[g.itemCode] = (sum[g.itemCode] or 0) + (g.quantity or 0) - (g.used or 0)
+          end
+        end
+      end
+      collect(b.pending)
+      if b.inflight ~= nil then collect(b.inflight.grants) end
+      for _, old in ipairs(b.legacy) do collect(old.grants) end
+      return sum
+    end
+
+    method any unsent(any b)
+      local n = #b.pending
+      if b.inflight ~= nil then n = n + #b.inflight.grants end
+      for _, old in ipairs(b.legacy) do n = n + #old.grants end
+      return n
+    end
+
+    method any snapshot(any b, any maxEntries)
+      if b.bootId == nil then return nil end
+      local snap = { v = 1, instanceId = b.instanceId, bootId = b.bootId, seq = b.seq, maxBatch = b.maxBatch }
+      local room = maxEntries
+      if #b.legacy > 0 then
+        snap.legacy = {}
+        for i, old in ipairs(b.legacy) do
+          snap.legacy[i] = { bootId = old.bootId, seq = old.seq, grants = old.grants }
+          room = room - #old.grants
+        end
+      end
+      if b.inflight ~= nil then
+        snap.inflight = { seq = b.inflight.seq, grants = b.inflight.grants }
+        room = room - #b.inflight.grants
+      end
+      local n = math.min(#b.pending, math.max(room, 0))
+      if n > 0 then
+        snap.pending = {}
+        for i = 1, n do snap.pending[i] = b.pending[i] end
+      end
+      if n < #b.pending then snap.truncated = #b.pending - n end
+      return snap
+    end
+
+    method any isId(any v)
+      return type(v) == 'number' or type(v) == 'string'
+    end
+
+    method any validGrants(any grants)
+      if type(grants) ~= 'table' or #grants == 0 then return false end
+      for _, g in ipairs(grants) do
+        if type(g) ~= 'table' or type(g.characterId) ~= 'number' then return false end
+      end
+      return true
+    end
+
+    method any restore(any b, any snap)
+      if type(snap) ~= 'table' or snap.v ~= 1 or not self:isId(snap.bootId) or type(snap.seq) ~= 'number' then return 0 end
+      local restored = 0
+      local function push(bootId, seq, grants)
+        if not self:isId(bootId) or type(seq) ~= 'number' or not self:validGrants(grants) then return end
+        for _, g in ipairs(grants) do
+          g.meso, g.exp, g.quantity, g.used = g.meso or 0, g.exp or 0, g.quantity or 0, g.used or 0
+        end
+        b.legacy[#b.legacy + 1] = { old = true, bootId = bootId, seq = seq, batchId = b.instanceId .. '-' .. bootId .. '-' .. seq, grants = grants }
+        restored = restored + #grants
+      end
+      if type(snap.legacy) == 'table' then
+        for _, old in ipairs(snap.legacy) do
+          if type(old) == 'table' then push(old.bootId, old.seq, old.grants) end
+        end
+      end
+      if type(snap.inflight) == 'table' then push(snap.bootId, snap.inflight.seq, snap.inflight.grants) end
+      if type(snap.pending) == 'table' then
+        local seq = snap.seq
+        local size = b.maxBatch
+        if type(snap.maxBatch) == 'number' and snap.maxBatch >= 1 then size = math.floor(snap.maxBatch) end
+        for from = 1, #snap.pending, size do
+          local grants = {}
+          for i = from, math.min(from + size - 1, #snap.pending) do grants[#grants + 1] = snap.pending[i] end
+          seq = seq + 1
+          push(snap.bootId, seq, grants)
+        end
+      end
+      if restored > 0 then b.version = b.version + 1 end
+      return restored
+    end
+
+end

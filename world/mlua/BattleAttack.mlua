@@ -1,0 +1,45 @@
+-- 플레이어와 몬스터에 붙이는 공격 컴포넌트. 기본 AttackComponent 의 데미지는 항상 1 이라,
+-- 데미지 값만 전투 로직(generated/CombatLogic.mlua, 원본 world/logic/combat.lua)이 정하게 바꾼다.
+-- 부모 메서드에 실행 공간이 없으므로 여기에도 @ExecSpace 를 붙이지 않는다(붙이면 MSW 가 오류로 본다).
+@Component
+script BattleAttack extends AttackComponent
+
+    property number AttackPower = 20
+    property number Mastery = 0.6
+    property number Accuracy = 50
+    property number CritRate = 0.1
+    property number Defense = 5
+    property number Avoid = 20
+    property number SkillPercent = 100
+    -- 이번 공격으로 맞을 수 있는 대상 { [엔티티 번호] = true }. nil 이면 제한이 없다.
+    property any Allowed = nil
+
+    method integer CalcDamage(Entity attacker, Entity defender, string attackInfo)
+        local defense = 0
+        local avoid = 0
+        if isvalid(defender) and defender.BattleAttack ~= nil then
+            defense = defender.BattleAttack.Defense
+            avoid = defender.BattleAttack.Avoid
+        end
+        local result = _CombatLogic:calcDamage(
+            { attack = self.AttackPower, mastery = self.Mastery, accuracy = self.Accuracy, critRate = self.CritRate },
+            { defense = defense, avoid = avoid },
+            { damagePercent = self.SkillPercent, hitCount = 1 },
+            function() return math.random() end)
+        -- 빗나가면 0
+        return result.total
+    end
+
+    -- 공격 상자 안에 있어도 같은 편은 맞지 않는다. 몬스터끼리, 플레이어끼리는 때리지 못한다(PVP 없음).
+    method boolean IsAttackTarget(Entity defender, string attackInfo)
+        if not isvalid(defender) then return false end
+        local attackerIsPlayer = self.Entity.PlayerComponent ~= nil
+        local defenderIsPlayer = defender.PlayerComponent ~= nil
+        if attackerIsPlayer == defenderIsPlayer then return false end
+        if self.Allowed ~= nil and self.Allowed[defender.Id] ~= true then return false end
+        -- 맞은 직후이거나 죽은 플레이어는 맞지 않는다.
+        if defenderIsPlayer and defender.PlayerCharacter ~= nil and not defender.PlayerCharacter:CanBeHit() then return false end
+        return __base:IsAttackTarget(defender, attackInfo)
+    end
+
+end

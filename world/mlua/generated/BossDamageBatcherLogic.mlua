@@ -1,0 +1,104 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/boss_damage_batcher.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script BossDamageBatcherLogic extends Logic
+
+    property number MAX_DAMAGE = 1000000000000
+
+    method any new(any opts)
+      return {
+        instanceId = opts.instanceId,
+        bootId = opts.bootId,
+        flushInterval = opts.flushInterval or 3,
+        maxBatch = opts.maxBatch or 200,
+        fights = {},     -- 아직 보내지 않은 데미지. 보스 · 시즌마다 { bossId, season, order = { 캐릭터 번호 }, damage = { [캐릭터 번호] = 합 } }
+        inflight = nil,  -- 보냈지만 답을 못 받은 보고 { bossId, season, source, seq, entries }
+        seq = 0,
+        sinceFlush = 0,
+      }
+    end
+
+    method any fightOf(any b, any bossId, any season)
+      for _, f in ipairs(b.fights) do
+        if f.bossId == bossId and f.season == season then return f end
+      end
+      return nil
+    end
+
+    method void add(any b, any bossId, any season, any characterId, any damage)
+      if damage == nil or damage <= 0 then return end
+      local fight = self:fightOf(b, bossId, season)
+      if fight == nil then
+        fight = { bossId = bossId, season = season, order = {}, damage = {} }
+        b.fights[#b.fights + 1] = fight
+      end
+      if fight.damage[characterId] == nil then
+        fight.order[#fight.order + 1] = characterId
+        fight.damage[characterId] = 0
+      end
+      fight.damage[characterId] = fight.damage[characterId] + math.floor(damage)
+    end
+
+    method any tick(any b, any dt, any force)
+      b.sinceFlush = b.sinceFlush + dt
+      if not force and b.sinceFlush < b.flushInterval then return nil end
+      if b.inflight == nil then
+        local fight = b.fights[1]
+        if fight == nil or b.bootId == nil then return nil end
+        local entries, restOrder = {}, {}
+        for _, id in ipairs(fight.order) do
+          local amount = fight.damage[id]
+          if #entries < b.maxBatch then
+            local sent = math.min(amount, self.MAX_DAMAGE)
+            entries[#entries + 1] = { characterId = id, damage = sent }
+            amount = amount - sent
+          end
+          if amount > 0 then
+            fight.damage[id] = amount
+            restOrder[#restOrder + 1] = id
+          else
+            fight.damage[id] = nil
+          end
+        end
+        fight.order = restOrder
+        -- 보낸 보스는 줄의 맨 뒤로 보낸다. 남은 것이 없으면 뺀다.
+        table.remove(b.fights, 1)
+        if #restOrder > 0 then b.fights[#b.fights + 1] = fight end
+        b.seq = b.seq + 1
+        -- 보낸 쪽은 묶을 때 정한다. 다시 보내는 사이에 시작값이 바뀌어도 같은 이름으로 가야 백엔드가 같은 보고로 알아본다.
+        b.inflight = { bossId = fight.bossId, season = fight.season, source = b.instanceId .. '-' .. b.bootId, seq = b.seq, entries = entries }
+      end
+      b.sinceFlush = 0
+      return b.inflight
+    end
+
+    method any ack(any b, any seq)
+      if b.inflight ~= nil and b.inflight.seq == seq then
+        b.inflight = nil
+        return true
+      end
+      return false
+    end
+
+    method any close(any b, any bossId, any season)
+      local kept, dropped = {}, 0
+      for _, f in ipairs(b.fights) do
+        if f.bossId == bossId and f.season == season then
+          dropped = dropped + #f.order
+        else
+          kept[#kept + 1] = f
+        end
+      end
+      b.fights = kept
+      return dropped
+    end
+
+    method any unsent(any b)
+      local n = 0
+      for _, f in ipairs(b.fights) do n = n + #f.order end
+      if b.inflight ~= nil then n = n + #b.inflight.entries end
+      return n
+    end
+
+end

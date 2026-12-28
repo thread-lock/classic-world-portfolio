@@ -1,0 +1,73 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/hit_resolver.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script HitResolverLogic extends Logic
+
+    property number MAX_EVENTS = 64
+
+    method any snapshot(any list)
+      local copy = {}
+      for i, v in ipairs(list) do copy[i] = v end
+      return copy
+    end
+
+    method void removeValue(any list, any value)
+      for i, v in ipairs(list) do
+        if v == value then
+          table.remove(list, i)
+          return
+        end
+      end
+    end
+
+    method any resolve(any first, any getEntity)
+      local queue = { first }
+      local head = 1
+      local log = {}
+
+      while head <= #queue and #log < self.MAX_EVENTS do
+        local ev = queue[head]
+        head = head + 1
+
+        local target = getEntity(ev.targetId)
+        if target ~= nil and target.hp > 0 and ev.amount > 0 then
+          local amount = ev.amount
+
+          -- 피격 전 패시브: 1회용 보호막은 피해를 막고 스스로 목록에서 사라진다.
+          for _, passive in ipairs(self:snapshot(target.passives)) do
+            if passive.type == 'shield_once' and amount > 0 then
+              amount = 0
+              self:removeValue(target.passives, passive)
+            end
+          end
+
+          local dealt = math.min(amount, target.hp)
+          target.hp = target.hp - dealt
+          log[#log + 1] = {
+            attackerId = ev.attackerId, targetId = ev.targetId, amount = dealt,
+            counter = ev.counter == true, killed = target.hp == 0,
+          }
+
+          -- 피격 후 패시브: 반격. 살아 있고, 실제로 피해를 입었고, 이번 피격이 반격이 아닐 때만.
+          if dealt > 0 and target.hp > 0 and not ev.counter then
+            for _, passive in ipairs(self:snapshot(target.passives)) do
+              if passive.type == 'counter' then
+                queue[#queue + 1] = {
+                  attackerId = target.id, targetId = ev.attackerId,
+                  amount = math.floor(dealt * passive.ratio), counter = true,
+                }
+                if passive.charges ~= nil then
+                  passive.charges = passive.charges - 1
+                  if passive.charges <= 0 then self:removeValue(target.passives, passive) end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      return log
+    end
+
+end

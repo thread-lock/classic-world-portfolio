@@ -1,0 +1,37 @@
+{
+  "name": "classic-world-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MSW 기반 클래식 MMORPG를 가정한 라이브 서비스 백엔드 (Node.js + Redis + PostgreSQL) 와 인게임 로직 (Lua)",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node src/dev.ts",
+    "start": "node src/server.ts",
+    "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "loadtest": "node scripts/loadtest.ts",
+    "loadtest:hot": "node scripts/loadtest-hot.ts",
+    "gen:mlua": "node scripts/gen-mlua.ts",
+    "gen:ui": "node scripts/gen-ui.ts",
+    "check:mlua": "node scripts/check-mlua.ts",
+    "build:world": "node scripts/build-world.ts"
+  },
+  "dependencies": {
+    "fastify": "^5.0.0",
+    "ioredis": "^5.4.0",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@maplestoryworlds/mlua-lsp": "^1.1.6",
+    "@types/luaparse": "^0.2.13",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.11.0",
+    "embedded-postgres": "19.0.0-beta.20",
+    "luaparse": "^0.3.1",
+    "typescript": "^5.7.0",
+    "wasmoon": "^1.16.0"
+  }
+}

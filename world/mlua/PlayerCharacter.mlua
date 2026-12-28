@@ -1,0 +1,320 @@
+-- 플레이어 엔티티(DefaultPlayer)에 붙이는 컴포넌트. HP, MP, 공격과 스킬, 죽음과 부활, 입은 장비의 모습.
+--
+-- 계산은 generated 의 로직이 한다: PlayerStatsLogic(능력치), VitalsLogic(HP, MP, 간격, 무적 시간). 원본은 world/logic, 테스트 있음.
+-- 클라이언트는 "이 스킬을 쓰겠다"만 보낸다. 배운 스킬인지, MP 와 간격이 되는지, 누가 맞는지는 모두 서버가 정한다.
+@Component
+script PlayerCharacter extends Component
+
+    @Sync
+    property integer Level = 1
+    @Sync
+    property integer Exp = 0
+    @Sync
+    property integer ExpNeed = 1
+    @Sync
+    property integer Job = 0
+    @Sync
+    property integer Hp = 50
+    @Sync
+    property integer MaxHp = 50
+    @Sync
+    property integer Mp = 30
+    @Sync
+    property integer MaxMp = 30
+    @Sync
+    property integer Attack = 0
+    @Sync
+    property integer Defense = 0
+    @Sync
+    property boolean Dead = false
+    -- 로그인이 끝나 캐릭터를 받았는가
+    @Sync
+    property boolean Ready = false
+
+    property any Vitals = nil
+    property any Character = nil
+    property number StatWait = 0
+    property integer BuffShown = 0
+    property any Worn = nil
+
+    -- 공격 간격(초). 화면의 휘두르는 동작 길이에 맞췄다.
+    property number SwingSeconds = 0.65
+    property string TownMap = "map01"
+    property number TownX = 28.46
+    property number TownY = -2.6
+
+    @ExecSpace("ServerOnly")
+    method void OnBeginPlay()
+        self.Vitals = _VitalsLogic:new(self.MaxHp, self.MaxMp)
+        -- 기본 동작은 죽고 5초 뒤 저절로 부활한다. 부활 버튼으로만 살아나게 한다.
+        self.Entity.PlayerComponent.RespawnDuration = 100000
+        -- 처음 입고 있는 옷. 능력치가 없는 겉모습이라 저장하지 않는다.
+        self:Wear(MapleAvatarItemCategory.Coat, "1e50dcf2da074fd2bff595984e3cc4b2")
+        self:Wear(MapleAvatarItemCategory.Pants, "61f10ef0a6204e0ab6593bdf36fed3e5")
+        self:Wear(MapleAvatarItemCategory.Shoes, "202544d7095c42c5bfb3046619ab58cc")
+    end
+
+    @ExecSpace("ServerOnly")
+    method string UserId()
+        return self.Entity.PlayerComponent.UserId
+    end
+
+    @ExecSpace("ServerOnly")
+    method boolean IsAlive()
+        return self.Vitals ~= nil and not self.Vitals.dead
+    end
+
+    @ExecSpace("ServerOnly")
+    method boolean CanBeHit()
+        return self.Vitals ~= nil and _VitalsLogic:canBeHit(self.Vitals, _BackendClient.Clock)
+    end
+
+    -- 저장된 스킬 레벨. 배우지 않았으면 0.
+    @ExecSpace("ServerOnly")
+    method integer SkillLevel(integer code)
+        if self.Character == nil then return 0 end
+        for _, skill in ipairs(self.Character.state.skills or {}) do
+            if skill.code == code then return skill.level end
+        end
+        return 0
+    end
+
+    -- 캐릭터(레벨, 장비, 스킬)가 바뀌었을 때 능력치와 모습을 다시 맞춘다. full 이면 HP 와 MP 를 채운다.
+    @ExecSpace("ServerOnly")
+    method void Apply(any character, boolean full)
+        self.Character = character
+        local state = character.state
+        local weaponAttack = 0
+        local equipDefense = 0
+        local look = { weapon = "", cap = "" }
+        for _, equip in ipairs(state.equipment or {}) do
+            if equip.slot ~= nil then
+                weaponAttack = weaponAttack + equip.attack
+                equipDefense = equipDefense + equip.defense
+                local def = _GameData:Item(equip.itemCode)
+                if def ~= nil and def.look ~= nil then look[equip.slot] = def.look end
+            end
+        end
+        local passive = _GameData:Skill(1000001)
+        local hpPercent = 0
+        local passiveLevel = self:SkillLevel(1000001)
+        if passiveLevel > 0 then hpPercent = _PlayerStatsLogic:skillValue(passive.hpPercent, passiveLevel) end
+        local buff = _VitalsLogic:buffTotal(self.Vitals, _BackendClient.Clock)
+        self.BuffShown = buff
+        local stats = _PlayerStatsLogic:derive({ level = character.level, job = state.job or 0, weaponAttack = weaponAttack, equipDefense = equipDefense, hpPercent = hpPercent, buffDefense = buff })
+        _VitalsLogic:setMax(self.Vitals, stats.maxHp, stats.maxMp, full)
+        local weapon = self.Entity.BattleAttack
+        weapon.AttackPower = stats.attack
+        weapon.Mastery = stats.mastery
+        weapon.Accuracy = stats.accuracy
+        weapon.CritRate = stats.critRate
+        weapon.Defense = stats.defense
+        weapon.Avoid = stats.avoid
+        self.Attack = stats.attack
+        self.Defense = stats.defense
+        self.Job = state.job or 0
+        self:Wear(MapleAvatarItemCategory.OneHandedWeapon, look.weapon)
+        self:Wear(MapleAvatarItemCategory.Cap, look.cap)
+        self:Progress()
+        self:Show()
+        self.Ready = true
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Wear(any category, string ruid)
+        if self.Worn == nil then self.Worn = {} end
+        local key = tostring(category)
+        if self.Worn[key] == ruid then return end
+        self.Worn[key] = ruid
+        self.Entity.CostumeManagerComponent:SetEquip(category, ruid)
+    end
+
+    -- 레벨과 경험치를 화면에 내보낸다.
+    @ExecSpace("ServerOnly")
+    method void Progress()
+        self.Level = self.Character.level
+        self.Exp = self.Character.exp
+        self.ExpNeed = _ExpLogic:required(self.Character.level)
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Show()
+        local v = self.Vitals
+        self.Hp = v.hp
+        self.MaxHp = v.maxHp
+        self.Mp = v.mp
+        self.MaxMp = v.maxMp
+        self.Dead = v.dead
+        -- 엔진도 맞을 때마다 자기 체력(PlayerComponent.Hp, 처음 1000)을 따로 깎고, 0 이 되면 스스로 사망 처리한다(Maker 에서 확인).
+        -- 체력은 Vitals 만 정하므로 엔진 쪽은 늘 가득 채워 둔다.
+        local engine = self.Entity.PlayerComponent
+        if engine.Hp ~= 1000000 then
+            engine.MaxHp = 1000000
+            engine.Hp = 1000000
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void LevelUp()
+        self:Apply(self.Character, true)
+        self:ShowEffect("levelUp")
+        _WorldFx:Sound(self.Entity.CurrentMapName, _GameData:Asset("levelUpSound"), 0.8)
+    end
+
+    -- 모든 클라이언트에서 이 캐릭터에게 붙는 효과를 보여 준다.
+    @ExecSpace("Multicast")
+    method void ShowEffect(string name)
+        _EffectService:PlayEffectAttached(_GameData:Asset(name), self.Entity, Vector3(0, 0, 0), 0, Vector3(1, 1, 1), false, nil)
+    end
+
+    -- 공격이나 스킬. code 가 0 이면 기본 공격이다. left 는 보고 있는 방향(보여 주기와 상자의 방향에만 쓴다).
+    @ExecSpace("ServerOnly")
+    method void UseSkill(integer code, boolean left)
+        if not self.Ready then return end
+        local percent = 100
+        local targets = 1
+        local box = { 1.3, 1.1, 0.65 }
+        local mpCost = 0
+        local skill = nil
+        local level = 0
+        if code ~= 0 then
+            skill = _GameData:Skill(code)
+            level = self:SkillLevel(code)
+            if skill == nil or skill.kind == "passive" or level <= 0 then
+                _GameServer:Reply(self:UserId(), "skill", { error = "SKILL_NOT_LEARNED" })
+                return
+            end
+            mpCost = _PlayerStatsLogic:skillValue(skill.mp, level)
+        end
+        local refused = _VitalsLogic:act(self.Vitals, _BackendClient.Clock, self.SwingSeconds, mpCost)
+        if refused ~= nil then
+            if refused == "NO_MP" then _GameServer:Reply(self:UserId(), "skill", { error = "NO_MP" }) end
+            return
+        end
+        self:Show()
+        local mapName = self.Entity.CurrentMapName
+        if skill ~= nil and skill.kind == "buff" then
+            _VitalsLogic:addBuff(self.Vitals, code, _PlayerStatsLogic:skillValue(skill.defense, level), _BackendClient.Clock + _PlayerStatsLogic:skillValue(skill.seconds, level))
+            self:Apply(self.Character, false)
+            self:Swing(0, left, "alert")
+            _WorldFx:Sound(mapName, skill.sound, 0.8)
+            return
+        end
+        if skill ~= nil then
+            percent = _PlayerStatsLogic:skillValue(skill.damage, level)
+            targets = skill.targets
+            box = skill.box
+            _WorldFx:Sound(mapName, skill.sound, 0.8)
+        else
+            _WorldFx:Sound(mapName, _GameData:Asset("swing"), 0.7)
+        end
+        self:Swing(code, left, "swingO" .. tostring(math.random(1, 3)))
+        local dir = 1
+        if left then dir = -1 end
+        local pos = self.Entity.TransformComponent.WorldPosition
+        local weapon = self.Entity.BattleAttack
+        weapon.SkillPercent = percent
+        weapon.Allowed = _WorldFx:PickTargets(mapName, pos.x + dir * box[3], pos.y, box[1], box[2], targets)
+        if next(weapon.Allowed) ~= nil then
+            weapon:AttackFrom(Vector2(box[1] + 0.6, box[2] + 0.6), Vector2(pos.x + dir * box[3], pos.y + 0.35), "skill")
+            if skill ~= nil and skill.hit ~= nil then self:HitEffects(weapon.Allowed, skill.hit) end
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void HitEffects(table targets, string ruid)
+        for id, _ in pairs(targets) do
+            local monster = _EntityService:GetEntity(id)
+            if isvalid(monster) then
+                local pos = monster.TransformComponent.WorldPosition
+                self:ShowHit(ruid, pos.x, pos.y + 0.35)
+            end
+        end
+    end
+
+    @ExecSpace("Multicast")
+    method void ShowHit(string ruid, number x, number y)
+        if self:IsServer() then return end
+        _EffectService:PlayEffect(ruid, self.Entity, Vector3(x, y, 0), 0, Vector3(1, 1, 1), false, nil)
+    end
+
+    -- 휘두르는 동작과 스킬 효과를 모든 클라이언트에 보여 준다.
+    @ExecSpace("Multicast")
+    method void Swing(integer code, boolean left, string action)
+        if self:IsServer() then return end
+        local avatar = self.Entity.AvatarRendererComponent
+        if avatar ~= nil then
+            local body = avatar:GetBodyEntity()
+            if isvalid(body) then
+                body:SendEvent(ActionStateChangedEvent(action, action, 1.3, SpriteAnimClipPlayType.Onetime, 0, 2147483647))
+            end
+        end
+        if code == 0 then return end
+        local skill = _GameData:Skill(code)
+        if skill == nil or skill.effect == nil then return end
+        local pos = self.Entity.TransformComponent.WorldPosition
+        -- 원본 효과는 왼쪽을 본다.
+        _EffectService:PlayEffect(skill.effect, self.Entity, Vector3(pos.x, pos.y, 0), 0, Vector3(1, 1, 1), false, { FlipX = not left })
+    end
+
+    @ExecSpace("ServerOnly")
+    @EventSender("Self")
+    handler HandleHitEvent(HitEvent event)
+        if self.Vitals == nil then return end
+        local dealt = _VitalsLogic:damage(self.Vitals, event.TotalDamage, _BackendClient.Clock)
+        if dealt <= 0 then return end
+        self:Show()
+        if self.Vitals.dead then
+            self:Die()
+            return
+        end
+        local dir = 1
+        if isvalid(event.AttackerEntity) and event.AttackerEntity.TransformComponent.WorldPosition.x > self.Entity.TransformComponent.WorldPosition.x then dir = -1 end
+        self:Pushed(dir, self:UserId())
+    end
+
+    -- 플레이어의 물리는 본인의 클라이언트가 계산하므로 밀려나는 것도 거기서 한다.
+    @ExecSpace("Client")
+    method void Pushed(integer dir)
+        self.Entity.RigidbodyComponent:AddForce(Vector2(dir * 2.2, 1.6))
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Die()
+        self.Entity.PlayerComponent:ProcessDead()
+        _WorldFx:Sound(self.Entity.CurrentMapName, _GameData:Asset("tombstone"), 0.8)
+        _GameServer:Reply(self:UserId(), "dead", { ok = true })
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Revive()
+        if self.Vitals == nil or not self.Vitals.dead then return end
+        _VitalsLogic:revive(self.Vitals, _BackendClient.Clock)
+        self.Entity.PlayerComponent:ProcessRevive()
+        _TeleportService:TeleportToMapPosition(self.Entity, Vector3(self.TownX, self.TownY, 0), self.TownMap)
+        if self.Character ~= nil then self:Apply(self.Character, true) end
+        self:Show()
+    end
+
+    -- 포션. 효과가 있을 때만 쓴다. 가진 수량은 부르는 쪽(GameServer)이 확인한다.
+    @ExecSpace("ServerOnly")
+    method boolean Drink(table item)
+        if self.Vitals == nil then return false end
+        local used = _VitalsLogic:heal(self.Vitals, item.hp or 0, item.mp or 0)
+        if used then self:Show() end
+        return used
+    end
+
+    @ExecSpace("ServerOnly")
+    method void OnUpdate(number delta)
+        if not self.Ready then return end
+        self.StatWait = self.StatWait + delta
+        if self.StatWait < 0.5 then return end
+        _VitalsLogic:regen(self.Vitals, self.StatWait)
+        self.StatWait = 0
+        -- 강화 효과가 끝났으면 방어력을 되돌린다.
+        if _VitalsLogic:buffTotal(self.Vitals, _BackendClient.Clock) ~= self.BuffShown then self:Apply(self.Character, false) end
+        self:Show()
+    end
+
+end

@@ -1,0 +1,2220 @@
+-- MSW 공식 mLua 언어 서버의 진단을 통과한 파일입니다(npm run check:mlua).
+--
+-- 유저 화면. 버튼을 누르면 서버(GameServer)에 요청하고, 돌아온 결과(Receive)를 화면에 그린다.
+-- 화면 구성은 world/ui/GameUI.ui 에 있다(scripts/gen-ui.ts 로 생성).
+--
+--   아래      상태 바(레벨, 직업, HP, MP, 경험치, 메소, 아직 저장되지 않은 보상 건수)
+--   그 위     퀵슬롯(공격, 스킬 3개, 포션 2개, 줍기)과 메뉴, 결과 안내 한 줄, 획득 기록
+--   위        맵 이름, 파티원의 HP, 보스 체력
+--   가운데    기능마다 모습이 다른 창. 장비·능력치, 아이템, 스킬, 상점은 좁은 창이고 거래소는 화면 전체를 덮는다
+--   그 밖     NPC 대화, 쓰러졌을 때의 부활 창
+--
+--   키        Ctrl 공격, 1~3 스킬, 4 HP 포션, 5 MP 포션, Z 줍기, 위쪽 화살표 포탈, F 대화, E 장비, I K Q P 창, Esc 닫기
+--
+-- 이 스크립트는 판단하지 않는다. 가격, 수량, 잔액 검사는 모두 백엔드가 하고, 여기서는 받은 값을 보여 주기만 한다.
+-- 서버에 보내는 것도 "무엇을 하고 싶은지"뿐이고, 누구인지는 서버가 MSW 에서 받는다.
+@Logic
+script GameClient extends Logic
+
+    property string Root = "/ui/GameUI/"
+    property integer RowCount = 6
+
+    property boolean Bound = false
+    property string Tab = ""
+    property any RowActions = nil
+    property any FootActions = nil
+    property any Inventory = nil
+    property integer MarketItem = 2000000
+    -- 거래소의 탭(1 검색, 2 시세, 3 판매, 4 완료)과 고른 매물, 판매 탭에서 보는 종류
+    property integer AuctionTab = 1
+    property integer ListingPick = 0
+    property integer SellTab = 2
+    property any SellSlots = nil
+    property any OwnListings = nil
+    property any DoneTrades = nil
+    property any History = nil
+    property integer SellItem = 0
+    property integer SellHave = 0
+    property integer SellQuantity = 1
+    property integer SellPrice = 100
+    property number Meso = 0
+    property any Listings = nil
+    property any Mails = nil
+    property integer MarketMe = 0
+    property any TradeItems = nil
+    property integer MailPick = 0
+    property integer RankTab = 1
+    property any Ranks = nil
+    property string EquipPick = "weapon"
+    property any Dressed = nil
+    property integer SlotCount = 32
+    property integer SellSlotCount = 33
+    property integer BagTab = 2
+    -- 스크롤바가 있는 목록(bag, Buy, Own). path 는 스크롤바의 자리, view 는 보이는 줄 수, rows 는 전체 줄 수, top 은 위로 지나간 줄 수다.
+    property any Scroll = nil
+    -- 고른 칸. 소비와 기타는 아이템 번호, 장비는 장비 한 개의 번호다.
+    property integer SelectedItem = 0
+    property any State = nil
+    property any ShownIcon = nil
+    property any ShownText = nil
+    property any ListRows = nil
+    property integer ListPage = 1
+    -- 상점: 양쪽의 줄, 고른 줄. 왼쪽이 Buy, 오른쪽이 Own 이다.
+    property any ShopRows = nil
+    property any ShopPick = nil
+    property integer ShopTab = 2
+    property integer EnhanceId = 0
+    property integer ScrollPick = 0
+    property any Scrolls = nil
+    property number ForgeUntil = 0
+    property any Party = nil
+    property any TalkActions = nil
+    property any Npcs = nil
+    property any LogLines = nil
+    property number LogUntil = 0
+    property number NextAttack = 0
+    property number NextHud = 0
+    property number NextParty = 0
+    property number BossSeen = -100
+    property boolean Prepared = false
+    property boolean HasState = false
+    property any SlotItems = nil
+    property any SlotShown = nil
+    -- 답을 기다리는 동작. 종류마다 다시 누를 수 있는 시각을 적는다(Press).
+    property any Waiting = nil
+
+    property number Clock = 0
+    property number NextState = 0
+    property number ToastUntil = 0
+
+    @ExecSpace("ClientOnly")
+    method Entity Find(string path)
+        return _EntityService:GetEntityByPath(self.Root .. path)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void SetText(string path, string text)
+        local entity = self:Find(path)
+        if entity ~= nil and entity.TextComponent ~= nil and entity.TextComponent.Text ~= text then
+            entity.TextComponent.Text = text
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void Show(string path, boolean visible)
+        local entity = self:Find(path)
+        if entity ~= nil then entity.Enable = visible end
+    end
+
+    @ExecSpace("ClientOnly")
+    method string ItemName(integer code)
+        local def = _GameData:Item(code)
+        if def ~= nil then return def.name end
+        return "아이템 " .. tostring(code)
+    end
+
+    -- 1234567 -> "1,234,567"
+    @ExecSpace("ClientOnly")
+    method string Comma(number value)
+        local text = tostring(math.floor(value))
+        local out = ""
+        local count = 0
+        for i = #text, 1, -1 do
+            out = string.sub(text, i, i) .. out
+            count = count + 1
+            if count % 3 == 0 and i > 1 then out = "," .. out end
+        end
+        return out
+    end
+
+    @ExecSpace("ClientOnly")
+    method string ErrorText(string code)
+        local texts = {
+            NETWORK = "서버 응답이 없습니다. 잠시 뒤 다시 시도해 주세요.",
+            BUSY = "요청이 많습니다. 잠시 뒤 다시 시도해 주세요.",
+            RATE_LIMITED = "요청이 많습니다. 잠시 뒤 다시 시도해 주세요.",
+            NOT_READY = "접속 중입니다. 잠시만 기다려 주세요.",
+            INSUFFICIENT_MESO = "메소가 부족합니다.",
+            INSUFFICIENT_ITEM = "아이템이 부족합니다.",
+            LISTING_CLOSED = "이미 팔렸거나 취소된 매물입니다.",
+            CANNOT_BUY_OWN_LISTING = "내가 올린 매물은 살 수 없습니다.",
+            NOT_FOUND = "찾을 수 없습니다.",
+            MESO_LIMIT = "메소를 더 가질 수 없습니다.",
+            ITEM_LIMIT = "가방이 가득 차 더 가질 수 없습니다.",
+            MAIL_ALREADY_CLAIMED = "이미 받은 우편입니다.",
+            MAIL_EXPIRED = "보관 기한이 지난 우편입니다.",
+            MAIL_CLAIM_IN_PROGRESS = "처리 중입니다. 잠시 뒤 다시 확인해 주세요.",
+            MARKET_RESTRICTED = "거래소 이용이 제한된 캐릭터입니다.",
+            SELLER_RESTRICTED = "판매자의 거래가 제한되어 살 수 없는 매물입니다.",
+            REGION_MISMATCH = "다른 지역의 매물은 살 수 없습니다.",
+            INVALID_AMOUNT = "수량과 가격을 다시 확인해 주세요.",
+            INVALID_QUANTITY = "수량을 다시 확인해 주세요.",
+            IDEMPOTENCY_KEY_REUSED = "요청이 겹쳤습니다. 다시 시도해 주세요.",
+            NOT_OWNER = "내가 올린 매물이 아닙니다.",
+            TOO_MANY_LISTINGS = "올릴 수 있는 매물 수를 넘었습니다.",
+            PRICE_TOO_HIGH = "가격이 너무 높습니다.",
+            TOO_FAR = "NPC 에게 더 가까이 가세요.",
+            NO_MP = "MP가 부족합니다.",
+            SKILL_NOT_LEARNED = "아직 배우지 않은 스킬입니다.",
+            LEVEL_TOO_LOW = "레벨이 부족합니다.",
+            SCROLL_MISMATCH = "이 장비에는 쓸 수 없는 주문서입니다.",
+            NO_UPGRADE_SLOT = "더 강화할 수 없는 장비입니다.",
+            EQUIPPED = "입고 있는 장비는 팔 수 없습니다.",
+            EQUIPMENT_FULL = "장비 칸이 가득 차 장비를 주울 수 없습니다.",
+            NOT_EQUIPMENT = "입을 수 없는 아이템입니다.",
+            UNKNOWN_EQUIPMENT = "알 수 없는 장비입니다.",
+            NOT_SCROLL = "주문서가 아닙니다.",
+            NOT_FOR_SALE = "상점에서 팔지 않는 아이템입니다.",
+            NOT_SELLABLE = "상점에 팔 수 없는 아이템입니다.",
+            INVALID_JOB = "전직할 수 없는 직업입니다.",
+            NO_SKILL_POINT = "스킬 포인트가 부족합니다.",
+            SKILL_MAX = "더 올릴 수 없는 스킬입니다.",
+            WRONG_JOB = "이 직업은 배울 수 없는 스킬입니다.",
+            QUEST_LOCKED = "먼저 끝내야 하는 퀘스트가 있습니다.",
+            QUEST_DONE = "이미 끝낸 퀘스트입니다.",
+            QUEST_NOT_ACTIVE = "맡지 않은 퀘스트입니다.",
+            NOT_STACKABLE = "거래소에 올릴 수 없는 아이템입니다.",
+            PARTY_ALREADY = "이미 파티에 들어 있습니다.",
+            PARTY_FULL = "파티 인원이 가득 찼습니다.",
+            PARTY_NOT_LEADER = "파티장만 초대할 수 있습니다.",
+            PARTY_NO_INVITE = "받은 초대가 없습니다.",
+            PARTY_SELF = "자신은 초대할 수 없습니다.",
+        }
+        local text = texts[code]
+        if text == nil then return "처리하지 못했습니다 (" .. code .. ")" end
+        return text
+    end
+
+    @ExecSpace("ClientOnly")
+    method void Toast(string text)
+        self:SetText("Toast/Text", text)
+        self:Show("Toast", true)
+        self.ToastUntil = self.Clock + 3.5
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnBeginPlay()
+        self.RowActions = {}
+        self.FootActions = {}
+        self.Inventory = {}
+        self.Listings = {}
+        self.Mails = {}
+        self.SlotItems = {}
+        self.SlotShown = {}
+        self.Waiting = {}
+        self.TalkActions = {}
+        self.LogLines = {}
+        self.ShownIcon = {}
+        self.ListRows = {}
+        self.Dressed = {}
+        self.SellSlots = {}
+        self.OwnListings = {}
+        self.DoneTrades = {}
+        self.ShopRows = { Buy = {}, Own = {} }
+        self.Scroll = {
+            bag = { path = "Panel/Grid/Scroll", view = 8, rows = 8, top = 0 },
+            Buy = { path = "Panel/Shop/Buy/Scroll", view = 5, rows = 5, top = 0 },
+            Own = { path = "Panel/Shop/Own/Scroll", view = 5, rows = 5, top = 0 },
+        }
+        self.ShopPick = { Buy = 0, Own = 0 }
+        self.Party = { members = {}, others = {} }
+    end
+
+    -- 화면이 만들어진 뒤에 한 번 버튼을 연결한다. 시작 직후에는 UI 가 아직 없을 수 있어 OnUpdate 에서 될 때까지 시도한다.
+    @ExecSpace("ClientOnly")
+    method void Bind()
+        if self:Find("Menu/Hunt") == nil then return end
+        self.Bound = true
+        local menus = { "Hunt", "Boss", "Equip", "Bag", "Skill", "Quest", "Party", "Market", "Mail", "Ranking", "Channel" }
+        for _, name in ipairs(menus) do
+            local key = name
+            self:Find("Menu/" .. key):ConnectEvent(ButtonClickEvent, function(event) self:OnMenu(key) end)
+        end
+        for _, path in ipairs({ "Panel", "Panel/Grid", "Panel/Equip", "Panel/Skill", "Panel/Shop/Own", "Panel/Auction" }) do
+            self:Find(path .. "/Close"):ConnectEvent(ButtonClickEvent, function(event) self:ClosePanel() end)
+        end
+        for i = 1, self.RowCount do
+            local index = i
+            self:Find("Panel/Row" .. tostring(index) .. "/BtnA"):ConnectEvent(ButtonClickEvent, function(event) self:OnRow(index, "a") end)
+            self:Find("Panel/Row" .. tostring(index) .. "/BtnB"):ConnectEvent(ButtonClickEvent, function(event) self:OnRow(index, "b") end)
+        end
+        for i = 1, 3 do
+            local index = i
+            self:Find("Panel/Foot" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnFoot(index) end)
+            self:Find("Panel/Tip/Act" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnFoot(index) end)
+        end
+        for i = 1, 5 do
+            local index = i
+            self:Find("Panel/Grid/Tab" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnBagTab(index) end)
+        end
+        for i = 1, self.SlotCount do
+            local index = i
+            self:Find("Panel/Grid/Slot" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnSlot(index) end)
+        end
+        for i = 1, 7 do
+            local index = i
+            self:Find("Quick/Slot" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:UseQuick(index) end)
+        end
+        for i = 1, 2 do
+            local index = i
+            self:Find("Talk/Btn" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnTalk(index) end)
+        end
+        self.TradeItems = { 2000000, 2000002, 2000003, 2040002, 2043001, 2043002, 4000001, 4000004, 4000010, 4000019, 4000040 }
+        for i, code in ipairs(self.TradeItems) do
+            local itemCode = code
+            local path = "Panel/Auction/Side/Item" .. tostring(i)
+            self:SetIcon(path .. "/Icon", code)
+            self:SetText(path .. "/Name", self:ItemName(code))
+            self:Find(path):ConnectEvent(ButtonClickEvent, function(event) self:PickTrade(itemCode) end)
+        end
+        for i = 1, 8 do
+            local index = i
+            self:Find("Panel/Auction/Find/Row" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnListing(index) end)
+            self:Find("Panel/Auction/Sell/Row" .. tostring(index) .. "/Act"):ConnectEvent(ButtonClickEvent, function(event) self:OnOwnListing(index) end)
+            self:Find("Panel/Post/Row" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnMail(index) end)
+        end
+        for i = 1, 5 do
+            local index = i
+            self:Find("Panel/Forge/Card" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnScroll(index) end)
+            self:Find("Panel/Auction/Sell/Count/Step" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:ChangeSell(({ -10, -1, 1, 10, 1000000 })[index], 0) end)
+            self:Find("Panel/Auction/Sell/Cost/Step" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:ChangeSell(0, ({ -100, -10, 10, 100, 1000 })[index]) end)
+        end
+        for i = 1, 4 do
+            local index = i
+            self:Find("Panel/Auction/Tab" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OpenAuction(index) end)
+            self:Find("Panel/Auction/Sell/Tab" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnSellTab(index + 1) end)
+            self:Find("Panel/Skill/Row" .. tostring(index) .. "/Up"):ConnectEvent(ButtonClickEvent, function(event) self:OnSkillUp(index) end)
+        end
+        for i = 1, self.SellSlotCount do
+            local index = i
+            self:Find("Panel/Auction/Sell/Slot" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnSellSlot(index) end)
+        end
+        for _, key in ipairs({ "bag", "Buy", "Own" }) do
+            local name = key
+            local path = self.Scroll[name].path
+            self:Find(path .. "/Up"):ConnectEvent(ButtonClickEvent, function(event) self:ScrollBy(name, -1) end)
+            self:Find(path .. "/Down"):ConnectEvent(ButtonClickEvent, function(event) self:ScrollBy(name, 1) end)
+            self:Find(path .. "/Track"):ConnectEvent(UITouchDownEvent, function(event) self:OnScrollTouch(name, event.TouchPoint) end)
+            self:Find(path .. "/Track"):ConnectEvent(UITouchDragEvent, function(event) self:OnScrollTouch(name, event.TouchPoint) end)
+        end
+        _InputService:ConnectEvent(MouseScrollEvent, function(event) self:OnWheel(event.ScrollDelta) end)
+        self:Find("Panel/Auction/Find/Refresh"):ConnectEvent(ButtonClickEvent, function(event) self:PickTrade(self.MarketItem) end)
+        self:Find("Panel/Auction/Find/Buy"):ConnectEvent(ButtonClickEvent, function(event) self:OnBuy() end)
+        self:Find("Panel/Auction/Sell/Go"):ConnectEvent(ButtonClickEvent, function(event) self:OnSell() end)
+        self:Find("Panel/Equip/Choose"):ConnectEvent(ButtonClickEvent, function(event) self:OpenEquipBag() end)
+        for _, name in ipairs({ "Buy", "Own" }) do
+            local side = name
+            local root = "Panel/Shop/" .. side
+            for i = 1, 5 do
+                local index = i
+                self:Find(root .. "/Row" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnShopRow(side, index) end)
+            end
+            self:Find(root .. "/Go"):ConnectEvent(ButtonClickEvent, function(event) self:OnShopGo(side, false) end)
+            self:Find(root .. "/Many"):ConnectEvent(ButtonClickEvent, function(event) self:OnShopGo(side, true) end)
+        end
+        for i = 1, 5 do
+            local index = i
+            self:Find("Panel/Shop/Own/Tab" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnShopTab(index) end)
+        end
+        self:Find("Panel/Forge/Go"):ConnectEvent(ButtonClickEvent, function(event) self:OnForge() end)
+        self:Find("Panel/Post/Letter/Claim"):ConnectEvent(ButtonClickEvent, function(event) self:OnClaim() end)
+        for i = 1, 2 do
+            local index = i
+            self:Find("Panel/Rank/Tab" .. tostring(index)):ConnectEvent(ButtonClickEvent, function(event) self:OnRankTab(index) end)
+        end
+        for _, name in ipairs({ "weapon", "cap" }) do
+            local slot = name
+            self:Find("Panel/Equip/" .. slot):ConnectEvent(ButtonClickEvent, function(event) self:OnEquipSlot(slot) end)
+        end
+        self:Find("Dead/Revive"):ConnectEvent(ButtonClickEvent, function(event) _GameServer:RequestRevive() end)
+        self:Show("Panel", false)
+        self:Show("Toast", false)
+    end
+
+    -- 기본 조작 중 겹치는 것을 뺀다. 공격은 서버가 판정하므로 기본 공격 동작은 쓰지 않는다.
+    @ExecSpace("ClientOnly")
+    method void Prepare(Entity player)
+        if player.PlayerControllerComponent == nil then return end
+        self.Prepared = true
+        player.PlayerControllerComponent:RemoveActionKey(KeyboardKey.LeftControl)
+        self:SetText("Hud/Name", player.PlayerComponent.Nickname)
+        self:SetQuickIcon(1, _GameData:Item(1302000).icon)
+        self:SetQuickIcon(2, _GameData:Skill(1001004).icon)
+        self:SetQuickIcon(3, _GameData:Skill(1001005).icon)
+        self:SetQuickIcon(4, _GameData:Skill(1001003).icon)
+        self:SetQuickIcon(5, _GameData:Item(2000000).icon)
+        self:SetQuickIcon(6, _GameData:Item(2000003).icon)
+        self:SetQuickIcon(7, "00a1849874db4ab8b3e62a3dfda69f14")   -- 줍기. 금화 아이콘
+        self.HasState = false   -- 배우지 않은 스킬을 어둡게 하려면 그림을 넣은 뒤에 값을 한 번 더 받아야 한다.
+    end
+
+    @ExecSpace("ClientOnly")
+    method void SetQuickIcon(integer index, string ruid)
+        self:SetPicture("Quick/Slot" .. tostring(index) .. "/Icon", ruid)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnUpdate(number delta)
+        self.Clock = self.Clock + delta
+        if not self.Bound then
+            self:Bind()
+            return
+        end
+        if self.ForgeUntil > 0 and self.Clock > self.ForgeUntil then
+            self.ForgeUntil = 0
+            self:Show("Panel/Forge/Result", false)
+        end
+        if self.ToastUntil > 0 and self.Clock >= self.ToastUntil then
+            self.ToastUntil = 0
+            self:Show("Toast", false)
+        end
+        local player = _UserService.LocalPlayer
+        if not isvalid(player) then return end
+        if not self.Prepared then self:Prepare(player) end
+        -- 캐릭터 값은 바뀔 때마다 서버가 보내 준다. 처음 받을 때까지만 달라고 한다.
+        if not self.HasState and self.Clock >= self.NextState then
+            self.NextState = self.Clock + 2
+            _GameServer:RequestState()
+        end
+        if self.Clock >= self.NextHud then
+            self.NextHud = self.Clock + 0.1
+            self:DrawHud(player)
+        end
+        if self.Tab == "party" and self.Clock >= self.NextParty then
+            self.NextParty = self.Clock + 3
+            _PartyManager:RequestParty()
+        end
+        if self.LogUntil > 0 and self.Clock >= self.LogUntil then
+            self.LogUntil = 0
+            self.LogLines = {}
+            self:SetText("Log", "")
+        end
+        -- 누르고 있으면 이어서 공격한다. 간격은 서버가 다시 확인한다.
+        if _InputService:IsKeyPressed(KeyboardKey.LeftControl) then self:UseQuick(1) end
+    end
+
+    -- ---------- 상태 바와 퀵슬롯 ----------
+    @ExecSpace("ClientOnly")
+    method void SetFill(string path, number width, number ratio)
+        local fill = self:Find(path)
+        if fill == nil then return end
+        local size = fill.UITransformComponent.RectSize
+        fill.UITransformComponent.RectSize = Vector2(width * math.max(0, math.min(1, ratio)), size.y)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawHud(Entity player)
+        local me = player.PlayerCharacter
+        if me == nil or not me.Ready then return end
+        self:SetText("Hud/Level", "LV. " .. tostring(me.Level))
+        local job = "초보자"
+        if me.Job == 100 then job = "전사" end
+        self:SetText("Hud/Job", job)
+        self:SetText("Hud/HpText", tostring(me.Hp) .. " / " .. tostring(me.MaxHp))
+        self:SetText("Hud/MpText", tostring(me.Mp) .. " / " .. tostring(me.MaxMp))
+        local ratio = me.Exp / math.max(me.ExpNeed, 1)
+        self:SetText("Hud/ExpText", self:Comma(me.Exp) .. " / " .. self:Comma(me.ExpNeed) .. "  (" .. string.format("%.1f", ratio * 100) .. "%)")
+        self:SetFill("Hud/HpBack/Fill", 250, me.Hp / math.max(me.MaxHp, 1))
+        self:SetFill("Hud/MpBack/Fill", 247, me.Mp / math.max(me.MaxMp, 1))
+        self:SetFill("Hud/ExpBack/Fill", 557, ratio)
+        self:Show("Dead", me.Dead)
+        if me.Dead then
+            -- 쓰러져 있는 동안에는 부활 창만 보여 준다.
+            self:ClosePanel()
+            self:Show("Talk", false)
+        end
+        local names = { map01 = "헤네시스", hill = "헤네시스 북쪽 언덕", mushmom = "머쉬맘의 숲" }
+        self:SetText("MapBox/Text", names[player.CurrentMapName] or player.CurrentMapName)
+        self:Show("BossBar", self.Clock - self.BossSeen < 0.5)
+        self:DrawMembers()
+    end
+
+    -- 보스가 있는 맵에 있을 때 MonsterBrain 이 부른다.
+    @ExecSpace("ClientOnly")
+    method void ShowBoss(string name, integer hp, integer maxHp)
+        if not self.Bound then return end
+        self.BossSeen = self.Clock
+        self:SetText("BossBar/Name", name .. "   " .. self:Comma(hp) .. " / " .. self:Comma(maxHp))
+        self:SetFill("BossBar/Back/Fill", 680, hp / math.max(maxHp, 1))
+    end
+
+    -- 파티원의 HP. 엔티티의 동기화된 값을 읽으므로 서버에 묻지 않는다.
+    @ExecSpace("ClientOnly")
+    method void DrawMembers()
+        local members = self.Party.members or {}
+        for i = 1, 6 do
+            local path = "Member" .. tostring(i)
+            local card = members[i]
+            self:Show(path, card ~= nil and #members > 1)
+            if card ~= nil then
+                local level, hp, maxHp = card.level, card.hp, card.maxHp
+                local entity = _UserService:GetUserEntityByUserId(card.id)
+                if isvalid(entity) and entity.PlayerCharacter ~= nil then
+                    level, hp, maxHp = entity.PlayerCharacter.Level, entity.PlayerCharacter.Hp, entity.PlayerCharacter.MaxHp
+                end
+                self:SetText(path .. "/Name", "Lv." .. tostring(level) .. " " .. card.name)
+                self:SetFill(path .. "/Fill", 184, hp / math.max(maxHp, 1))
+            end
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void AddLog(string text)
+        table.insert(self.LogLines, text)
+        while #self.LogLines > 5 do table.remove(self.LogLines, 1) end
+        self.LogUntil = self.Clock + 5
+        self:SetText("Log", table.concat(self.LogLines, "\n"))
+    end
+
+    @ExecSpace("ClientOnly")
+    method integer CountOf(integer code)
+        for _, item in ipairs(self.Inventory) do
+            if item.item_code == code then return item.quantity end
+        end
+        return 0
+    end
+
+    -- HP 포션은 비싼 것보다 싼 것을 먼저 쓴다. 싼 것이 없으면 하얀 포션을 쓴다.
+    @ExecSpace("ClientOnly")
+    method integer HpPotion()
+        if self:CountOf(2000000) == 0 and self:CountOf(2000002) > 0 then return 2000002 end
+        return 2000000
+    end
+
+    @ExecSpace("ClientOnly")
+    method void UseQuick(integer index)
+        if index == 7 then
+            _GameServer:RequestPickUp()
+        elseif index == 5 then
+            _GameServer:RequestUseItem(self:HpPotion())
+        elseif index == 6 then
+            _GameServer:RequestUseItem(2000003)
+        else
+            if self.Clock < self.NextAttack then return end
+            self.NextAttack = self.Clock + 0.2
+            local codes = { 0, 1001004, 1001005, 1001003 }
+            local player = _UserService.LocalPlayer
+            if not isvalid(player) then return end
+            _GameServer:RequestAttack(codes[index], player.PlayerControllerComponent.LookDirectionX < 0)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    @EventSender("Service", "InputService")
+    handler HandleKeyDownEvent(KeyDownEvent event)
+        if not self.Bound then return end
+        local key = event.key
+        if key == KeyboardKey.Alpha1 then self:UseQuick(2)
+        elseif key == KeyboardKey.Alpha2 then self:UseQuick(3)
+        elseif key == KeyboardKey.Alpha3 then self:UseQuick(4)
+        elseif key == KeyboardKey.Alpha4 then self:UseQuick(5)
+        elseif key == KeyboardKey.Alpha5 then self:UseQuick(6)
+        elseif key == KeyboardKey.Z then self:UseQuick(7)
+        elseif key == KeyboardKey.UpArrow then _GameServer:RequestPortal()
+        elseif key == KeyboardKey.F then self:TalkToNearest()
+        elseif key == KeyboardKey.I then self:Toggle("bag", "Bag")
+        elseif key == KeyboardKey.E then
+            self:Toggle("equip", "Equip")
+        elseif key == KeyboardKey.K then self:Toggle("skill", "Skill")
+        elseif key == KeyboardKey.Q then self:Toggle("quest", "Quest")
+        elseif key == KeyboardKey.P then self:Toggle("party", "Party")
+        elseif key == KeyboardKey.Escape then
+            self:ClosePanel()
+            self:Show("Talk", false)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void Toggle(string tab, string menu)
+        if self.Tab == tab then
+            self:ClosePanel()
+        else
+            self:OnMenu(menu)
+        end
+    end
+
+    -- ---------- NPC 대화 ----------
+    @ExecSpace("ClientOnly")
+    method void AddNpc(Entity npc)
+        if self.Npcs == nil then self.Npcs = {} end
+        table.insert(self.Npcs, npc)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void TalkToNearest()
+        local player = _UserService.LocalPlayer
+        for _, npc in ipairs(self.Npcs or {}) do
+            if isvalid(npc) and npc.NpcTalk:IsNear(player) then
+                self:TalkTo(npc)
+                return
+            end
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void Say(string name, string text, string labelA, any onA, string labelB, any onB)
+        self:Show("Talk", true)
+        self:SetText("Talk/Name", name)
+        self:SetText("Talk/Text", text)
+        self:Show("Talk/Btn1", labelA ~= "")
+        self:Show("Talk/Btn2", labelB ~= "")
+        self:SetText("Talk/Btn1", labelA)
+        self:SetText("Talk/Btn2", labelB)
+        self.TalkActions = { onA, onB }
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnTalk(integer index)
+        self:Show("Talk", false)
+        local action = self.TalkActions[index]
+        if action ~= nil then action() end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void TalkTo(Entity npc)
+        if self.State == nil then return end
+        local talk = npc.NpcTalk
+        if not talk:IsNear(_UserService.LocalPlayer) then
+            self:Toast(self:ErrorText("TOO_FAR"))
+            return
+        end
+        self:ClosePanel()
+        if talk.Role == "shop" then
+            self:Show("Talk", false)
+            self:OpenShop()
+        elseif talk.Role == "job" then
+            if self.State.job == 100 then
+                self:Say(talk.NpcName, "훌륭한 전사가 되었군. 스킬 창(K)에서 포인트를 써서 스킬을 익히게.", "", nil, "닫기", nil)
+            elseif self.State.level < 10 then
+                self:Say(talk.NpcName, "전사의 길을 걷고 싶은가? 아직은 이르네. 레벨 10이 되면 다시 찾아오게.", "", nil, "닫기", nil)
+            else
+                self:Say(talk.NpcName, "이제 준비가 된 것 같군. 전사가 되면 HP가 크게 늘고 전사의 스킬을 배울 수 있네. 전사가 되겠는가?", "전사가 된다", function() _GameServer:RequestJob() end, "닫기", nil)
+            end
+        else
+            self:TalkQuest(talk.NpcName)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method string QuestState(integer id)
+        for _, quest in ipairs(self.State.quests or {}) do
+            if quest.id == id then return quest.state end
+        end
+        return ""
+    end
+
+    @ExecSpace("ClientOnly")
+    method string RewardText(any quest)
+        local text = "보상: 경험치 " .. self:Comma(quest.exp) .. ", 메소 " .. self:Comma(quest.meso)
+        if quest.reward ~= nil then text = text .. ", " .. self:ItemName(quest.reward.itemCode) .. " " .. tostring(quest.reward.quantity) .. "개" end
+        return text
+    end
+
+    -- 끝낼 수 있는 퀘스트, 진행 중인 퀘스트, 새로 맡을 퀘스트의 순서로 하나를 고른다.
+    @ExecSpace("ClientOnly")
+    method void TalkQuest(string name)
+        for _, id in ipairs(_GameData:QuestList()) do
+            local questId = id
+            local quest = _GameData:Quest(id)
+            local state = self:QuestState(id)
+            if state == "active" then
+                local have = self:CountOf(quest.need.itemCode)
+                if have >= quest.need.quantity then
+                    self:Say(name, "[" .. quest.name .. "]\n모두 모아 오셨군요! 정말 고맙습니다.\n" .. self:RewardText(quest), "완료", function() _GameServer:RequestQuestComplete(questId) end, "닫기", nil)
+                else
+                    self:Say(name, "[" .. quest.name .. "]\n" .. self:ItemName(quest.need.itemCode) .. " " .. tostring(have) .. " / " .. tostring(quest.need.quantity) .. "\n조금만 더 부탁드립니다.", "", nil, "닫기", nil)
+                end
+                return
+            end
+            if state == "" then
+                if self.State.level < quest.level then
+                    self:Say(name, "다음 부탁은 레벨 " .. tostring(quest.level) .. "이 되면 말씀드리겠습니다.", "", nil, "닫기", nil)
+                else
+                    self:Say(name, "[" .. quest.name .. "]\n" .. quest.text .. "\n" .. self:RewardText(quest), "수락", function() _GameServer:RequestQuestAccept(questId) end, "닫기", nil)
+                end
+                return
+            end
+        end
+        self:Say(name, "덕분에 마을이 평화로워졌습니다. 고맙습니다.", "", nil, "닫기", nil)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnMenu(string name)
+        if name == "Hunt" then
+            _GameServer:RequestHunt()
+        elseif name == "Boss" then
+            _GameServer:RequestBossHit()
+        elseif name == "Equip" then
+            self:OpenPanel("equip", "", "")
+            self:DrawEquip()
+        elseif name == "Bag" then
+            self:OpenBag()
+        elseif name == "Skill" then
+            self:OpenPanel("skill", "", "")
+            self:DrawSkills()
+        elseif name == "Quest" then
+            self:OpenPanel("quest", "퀘스트", "퀘스트는 마을의 NPC 에게 맡고, 끝나면 다시 찾아가 보상을 받습니다.")
+            self:DrawQuests()
+        elseif name == "Party" then
+            self:OpenPanel("party", "파티", "같은 맵의 파티원과 경험치를 나눕니다. 인원이 많을수록 총 경험치가 늘어납니다.")
+            self.NextParty = 0
+        elseif name == "Market" then
+            self:OpenMarket(self.MarketItem)
+        elseif name == "Mail" then
+            self:OpenPanel("mail", "우편함", "불러오는 중...")
+            self:DrawMailRows()
+            _GameServer:RequestMails()
+        elseif name == "Ranking" then
+            self:OpenPanel("ranking", "랭킹", "불러오는 중...")
+            _GameServer:RequestRanking()
+        elseif name == "Channel" then
+            self:OpenPanel("channel", "채널", "불러오는 중...")
+            _GameServer:RequestChannels()
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OpenMarket(integer itemCode)
+        self.MarketItem = itemCode
+        self:OpenAuction(1)
+    end
+
+    -- 거래소의 탭을 연다. 탭마다 서버에 묻는 것은 한 번이다.
+    @ExecSpace("ClientOnly")
+    method void OpenAuction(integer index)
+        self.AuctionTab = index
+        self:OpenPanel("market", "", "")
+        for i = 1, 4 do self:SetTab("Panel/Auction/Tab" .. tostring(i), i == index, "0475a7004a5547a3af34d6e4cac81d76") end
+        self:Show("Panel/Auction/Side", index <= 2)
+        self:Show("Panel/Auction/Find", index == 1)
+        self:Show("Panel/Auction/Price", index == 2)
+        self:Show("Panel/Auction/Sell", index == 3)
+        self:Show("Panel/Auction/Done", index == 4)
+        self:SetText("Panel/Auction/Meso", self:Comma(self.Meso))
+        local player = _UserService.LocalPlayer
+        if player ~= nil then self:SetText("Panel/Auction/Name", player.PlayerComponent.Nickname) end
+        if index <= 2 then
+            self:PickTrade(self.MarketItem)
+        else
+            self:DrawAuctionBag()
+            self:DrawTrades()
+            _GameServer:RequestTrades()
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void PickTrade(integer itemCode)
+        self.MarketItem = itemCode
+        for i, code in ipairs(self.TradeItems) do
+            if code == itemCode then
+                self:SetTint("Panel/Auction/Side/Item" .. tostring(i), 0.13, 0.53, 0.58)
+            else
+                self:SetTint("Panel/Auction/Side/Item" .. tostring(i), 0.2, 0.2, 0.2)
+            end
+        end
+        if self.AuctionTab == 1 then
+            self.Listings = {}
+            self.ListingPick = 0
+            self:DrawListings()
+            self:SetText("Panel/Auction/Find/Empty", "불러오는 중...")
+            _GameServer:RequestMarket(itemCode)
+        else
+            self.History = nil
+            self:DrawHistory()
+            self:SetText("Panel/Auction/Price/Empty", "불러오는 중...")
+            _GameServer:RequestHistory(itemCode)
+        end
+    end
+
+    -- 창을 열고 내용을 비운다. 내용은 서버의 답이 오면 채운다.
+    @ExecSpace("ClientOnly")
+    method void OpenPanel(string tab, string title, string hint)
+        self.Tab = tab
+        -- 넓은 틀을 쓰는 창과 저마다의 틀이 있는 창
+        local wide = tab ~= "bag" and tab ~= "equip" and tab ~= "skill" and tab ~= "shop" and tab ~= "market"
+        for _, name in ipairs({ "Frame", "Bar", "Title", "Close", "Hint" }) do self:Show("Panel/" .. name, wide) end
+        self:Show("Panel", true)
+        self:Show("Panel/Grid", tab == "bag")
+        self:Show("Panel/Equip", tab == "equip")
+        self:Show("Panel/Stat", tab == "equip")
+        self:Show("Panel/Tip", false)
+        self:Show("Panel/Skill", tab == "skill")
+        self:Show("Panel/Shop", tab == "shop")
+        self:Show("Panel/Auction", tab == "market")
+        self:Show("Panel/Post", tab == "mail")
+        self:Show("Panel/Rank", tab == "ranking")
+        self:Show("Panel/Forge", tab == "enhance")
+        self:Show("Panel/Channels", tab == "channel")
+        self:SetText("Panel/Title", title)
+        self:SetText("Panel/Hint", hint)
+        self:ClearRows(1)
+        for i = 1, 3 do
+            self:Show("Panel/Foot" .. tostring(i), false)
+            self:SetFoot(i, "", nil)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void ClosePanel()
+        self.Tab = ""
+        self:Show("Panel", false)
+    end
+
+    -- from 번째 줄부터 끝까지 숨긴다.
+    @ExecSpace("ClientOnly")
+    method void ClearRows(integer from)
+        for i = from, self.RowCount do
+            self:Show("Panel/Row" .. tostring(i), false)
+            self.RowActions[i] = nil
+        end
+    end
+
+    -- 한 줄을 채운다. 버튼 글자가 비어 있으면 그 버튼은 숨긴다.
+    @ExecSpace("ClientOnly")
+    method void SetRow(integer index, string text, string labelA, any onA, string labelB, any onB)
+        if index > self.RowCount then return end
+        local row = "Panel/Row" .. tostring(index)
+        self:Show(row, true)
+        -- 글의 첫 덩어리(빈칸 세 개 앞)가 이름, 나머지가 설명이다.
+        local cut = string.find(text, "   ", 1, true)
+        if cut == nil then
+            self:SetText(row .. "/Text", text)
+            self:SetText(row .. "/Sub", "")
+        else
+            self:SetText(row .. "/Text", string.sub(text, 1, cut - 1))
+            local from = string.find(text, "[^ ]", cut)
+            local rest = ""
+            if from ~= nil then rest = string.sub(text, from) end
+            self:SetText(row .. "/Sub", rest)
+        end
+        self:SetPicture(row .. "/Icon", "")
+        self:Show(row .. "/Gauge", false)
+        self:Show(row .. "/BtnA", labelA ~= "")
+        self:Show(row .. "/BtnB", labelB ~= "")
+        self:SetText(row .. "/BtnA", labelA)
+        self:SetText(row .. "/BtnB", labelB)
+        self.RowActions[index] = { a = onA, b = onB }
+    end
+
+    -- 창의 아래 버튼. 장비와 아이템 창에서는 설명 창(Tip) 안의 버튼이 그 자리다.
+    @ExecSpace("ClientOnly")
+    method void SetFoot(integer index, string label, any onClick)
+        local path = "Panel/Foot"
+        if self.Tab == "bag" or self.Tab == "equip" then path = "Panel/Tip/Act" end
+        path = path .. tostring(index)
+        self:Show(path, label ~= "")
+        self:SetText(path, label)
+        self.FootActions[index] = onClick
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnRow(integer index, string which)
+        local actions = self.RowActions[index]
+        if actions == nil then return end
+        local action = actions[which]
+        if action ~= nil then action() end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnFoot(integer index)
+        local action = self.FootActions[index]
+        if action ~= nil then action() end
+    end
+
+    -- 줄이 6개를 넘을 수 있는 목록. 넘으면 아래 세 번째 버튼으로 넘긴다.
+    -- rows: { icon, text, a, onA, b, onB }
+    @ExecSpace("ClientOnly")
+    method void DrawList(table rows, string empty)
+        self.ListRows = rows
+        local pages = math.max(1, math.ceil(#rows / self.RowCount))
+        if self.ListPage > pages then self.ListPage = 1 end
+        self:ClearRows(1)
+        for i = 1, self.RowCount do
+            local row = rows[(self.ListPage - 1) * self.RowCount + i]
+            if row ~= nil then
+                self:SetRow(i, row.text, row.a or "", row.onA, row.b or "", row.onB)
+                self:SetPicture("Panel/Row" .. tostring(i) .. "/Icon", row.icon or "")
+                if row.gauge ~= nil then
+                    local gauge = "Panel/Row" .. tostring(i) .. "/Gauge"
+                    self:Show(gauge, true)
+                    self:SetFill(gauge .. "/Fill", 250, row.gauge)
+                    self:SetText(gauge .. "/Text", row.gaugeText)
+                end
+            end
+        end
+        if #rows == 0 then self:SetRow(1, empty, "", nil, "", nil) end
+        if pages > 1 then
+            self:SetFoot(3, "다음 (" .. tostring(self.ListPage) .. "/" .. tostring(pages) .. ")", function()
+                self.ListPage = self.ListPage % pages + 1
+                self:DrawList(self.ListRows, empty)
+            end)
+        else
+            self:SetFoot(3, "", nil)
+        end
+    end
+
+    -- ---------- 스킬 ----------
+    @ExecSpace("ClientOnly")
+    method integer SkillLevel(integer code)
+        for _, skill in ipairs(self.State.skills or {}) do
+            if skill.code == code then return skill.level end
+        end
+        return 0
+    end
+
+    @ExecSpace("ClientOnly")
+    method string SkillText(any skill, integer level)
+        local shown = math.max(level, 1)
+        local function value(pair) return tostring(_PlayerStatsLogic:skillValue(pair, shown)) end
+        if skill.kind == "attack" then return "데미지 " .. value(skill.damage) .. "%, 대상 " .. tostring(skill.targets) .. ", MP " .. value(skill.mp) end
+        if skill.kind == "buff" then return "방어력 +" .. value(skill.defense) .. ", " .. value(skill.seconds) .. "초, MP " .. value(skill.mp) end
+        return "최대 HP +" .. value(skill.hpPercent) .. "%"
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawSkills()
+        if self.Tab ~= "skill" or self.State == nil then return end
+        local job = "초보자"
+        local hint = "레벨 10이 되면 마을의 전직 교관에게서 전사로 전직할 수 있습니다."
+        if self.State.job == 100 then
+            job = "전사"
+            hint = "숫자 키 1 파워 스트라이크, 2 슬래시 블러스트, 3 아이언 바디"
+        end
+        self:SetText("Panel/Skill/Head/Text", job)
+        self:SetPicture("Panel/Skill/Head/Icon", _GameData:Item(1302008).icon)
+        self:SetText("Panel/Skill/Hint", hint)
+        self:SetText("Panel/Skill/PointText", self:Comma(self.State.sp))
+        local list = _GameData:SkillList()
+        for i = 1, 4 do
+            local row = "Panel/Skill/Row" .. tostring(i)
+            local code = list[i]
+            self:Show(row, code ~= nil)
+            if code ~= nil then
+                local skill = _GameData:Skill(code)
+                local level = self:SkillLevel(code)
+                self:SetPicture(row .. "/Icon", skill.icon)
+                self:SetText(row .. "/Name", skill.name)
+                self:SetText(row .. "/Note", tostring(level) .. " / " .. tostring(skill.maxLevel) .. "   " .. self:SkillText(skill, level))
+                self:Show(row .. "/Up", self.State.sp > 0 and level < skill.maxLevel)
+            end
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnSkillUp(integer index)
+        local code = _GameData:SkillList()[index]
+        if code ~= nil then _GameServer:RequestSkillUp(code) end
+    end
+
+    -- ---------- 퀘스트 ----------
+    @ExecSpace("ClientOnly")
+    method void DrawQuests()
+        if self.Tab ~= "quest" or self.State == nil then return end
+        local rows = {}
+        for _, id in ipairs(_GameData:QuestList()) do
+            local quest = _GameData:Quest(id)
+            local state = self:QuestState(id)
+            local text = quest.name
+            local gauge = nil
+            local gaugeText = ""
+            if state == "done" then
+                text = text .. "   끝낸 퀘스트입니다."
+                gauge = 1
+                gaugeText = "완료"
+            elseif state == "active" then
+                local have = math.min(self:CountOf(quest.need.itemCode), quest.need.quantity)
+                text = text .. "   " .. self:ItemName(quest.need.itemCode) .. " 모으기"
+                gauge = have / quest.need.quantity
+                gaugeText = self:Comma(have) .. " / " .. tostring(quest.need.quantity)
+            else
+                text = text .. "   (레벨 " .. tostring(quest.level) .. "부터)"
+            end
+            table.insert(rows, { icon = _GameData:Item(quest.need.itemCode).icon, text = text, gauge = gauge, gaugeText = gaugeText })
+        end
+        self:DrawList(rows, "")
+    end
+
+    -- ---------- 상점 ----------
+    @ExecSpace("ClientOnly")
+    method void OpenShop()
+        self.Scroll.Buy.top = 0
+        self.Scroll.Own.top = 0
+        self.ShopPick = { Buy = 0, Own = 0 }
+        self:OpenPanel("shop", "", "")
+        for _, npc in ipairs(self.Npcs or {}) do
+            if isvalid(npc) and npc.NpcTalk.Role == "shop" and npc.SpriteRendererComponent ~= nil then
+                self:SetPicture("Panel/Shop/Buy/Face", npc.SpriteRendererComponent.SpriteRUID)
+            end
+        end
+        self:DrawShop()
+    end
+
+    -- 양쪽의 줄을 만든다. 줄마다 하나 거래(one)와 여러 개 거래(many)의 동작을 붙여 둔다.
+    @ExecSpace("ClientOnly")
+    method void DrawShop()
+        if self.Tab ~= "shop" or self.State == nil then return end
+        self:Dress("Panel/Shop/Own/Avatar")
+        self:SetText("Panel/Shop/Own/Meso", self:Comma(self.Meso))
+        local goods = {}
+        for _, code in ipairs(_GameData:Shop()) do
+            local itemCode = code
+            local item = _GameData:Item(code)
+            local row = { key = code, icon = item.icon, name = item.name, price = self:Comma(item.buy) .. " 메소" }
+            row.one = function() _GameServer:RequestShopBuy(itemCode, 1) end
+            if item.slot ~= nil then
+                row.price = row.price .. "     레벨 " .. tostring(item.reqLevel) .. "  " .. self:PowerText(item.attack or 0, item.defense or 0)
+            else
+                row.price = row.price .. "     " .. item.desc
+                row.many = function() _GameServer:RequestShopBuy(itemCode, 10) end
+            end
+            table.insert(goods, row)
+        end
+        local own = {}
+        if self.ShopTab == 1 then
+            for _, equip in ipairs(self.State.equipment or {}) do
+                local equipId = equip.id
+                if equip.slot == nil then
+                    local item = _GameData:Item(equip.itemCode)
+                    local sell = function() _GameServer:RequestShopSellEquip(equipId) end
+                    table.insert(own, { key = equip.id, icon = item.icon, name = self:EquipName(equip), price = self:Comma(item.sell) .. " 메소     " .. self:PowerText(equip.attack, equip.defense), one = sell })
+                end
+            end
+        else
+            for _, owned in ipairs(self.Inventory) do
+                local itemCode = owned.item_code
+                local quantity = owned.quantity
+                local item = _GameData:Item(itemCode)
+                if item ~= nil and self:CategoryOf(itemCode) == self.ShopTab then
+                    table.insert(own, { key = itemCode, icon = item.icon, name = item.name .. "  x" .. self:Comma(quantity), price = "개당 " .. self:Comma(item.sell) .. " 메소",
+                        one = function() _GameServer:RequestShopSell(itemCode, 1) end,
+                        many = function() _GameServer:RequestShopSell(itemCode, math.min(quantity, 1000)) end })
+                end
+            end
+        end
+        for i = 1, 5 do self:SetTab("Panel/Shop/Own/Tab" .. tostring(i), i == self.ShopTab, "0eae25782610411cb7dbd1eab236896f") end
+        self:DrawShopSide("Buy", goods)
+        self:DrawShopSide("Own", own)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawShopSide(string side, table rows)
+        self.ShopRows[side] = rows
+        local root = "Panel/Shop/" .. side
+        self:FitScroll(side, #rows)
+        local picked = nil
+        for i = 1, 5 do
+            local entry = rows[self.Scroll[side].top + i]
+            local row = root .. "/Row" .. tostring(i)
+            self:Show(row, entry ~= nil)
+            if entry ~= nil then
+                self:SetPicture(row .. "/Icon", entry.icon)
+                self:SetText(row .. "/Name", entry.name)
+                self:SetText(row .. "/Price", entry.price)
+                if entry.key == self.ShopPick[side] then
+                    self:SetTint(row, 0.45, 0.76, 0.93)
+                else
+                    self:SetTint(row, 0.79, 0.79, 0.79)
+                end
+            end
+        end
+        for _, entry in ipairs(rows) do
+            if entry.key == self.ShopPick[side] then picked = entry end
+        end
+        -- 다 팔린 물건은 고른 상태를 지운다. 그러지 않으면 다음에 같은 물건이 생겼을 때 저절로 골라져 있다.
+        if picked == nil then self.ShopPick[side] = 0 end
+        self:Show(root .. "/Many", picked == nil or picked.many ~= nil)
+        local empty = ""
+        if #rows == 0 then empty = "팔 수 있는 아이템이 없습니다." end
+        self:SetText(root .. "/Empty", empty)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnShopRow(string side, integer index)
+        local entry = self.ShopRows[side][self.Scroll[side].top + index]
+        if entry == nil then return end
+        self.ShopPick[side] = entry.key
+        self:DrawShopSide(side, self.ShopRows[side])
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnShopGo(string side, boolean many)
+        for _, entry in ipairs(self.ShopRows[side]) do
+            if entry.key == self.ShopPick[side] then
+                if many then
+                    if entry.many ~= nil then entry.many() end
+                else
+                    entry.one()
+                end
+                return
+            end
+        end
+        self:Toast("먼저 아이템을 눌러 고르세요.")
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnShopTab(integer index)
+        self.ShopTab = index
+        self.ShopPick.Own = 0
+        self.Scroll.Own.top = 0
+        self:DrawShop()
+    end
+
+    -- ---------- 장비와 강화 ----------
+    @ExecSpace("ClientOnly")
+    method string EquipName(any equip)
+        local name = self:ItemName(equip.itemCode)
+        if equip.upgrades > 0 then name = name .. " (+" .. tostring(equip.upgrades) .. ")" end
+        return name
+    end
+
+    @ExecSpace("ClientOnly")
+    method string PowerText(integer attack, integer defense)
+        if attack > 0 then return "공격력 " .. tostring(attack) end
+        return "방어력 " .. tostring(defense)
+    end
+
+    @ExecSpace("ClientOnly")
+    method any EquipOf(integer id)
+        if self.State == nil then return nil end
+        for _, equip in ipairs(self.State.equipment or {}) do
+            if equip.id == id then return equip end
+        end
+        return nil
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OpenEnhance(integer equipId)
+        self.EnhanceId = equipId
+        self.ListPage = 1
+        self:OpenPanel("enhance", "주문서 강화", "")
+        self:SetFoot(1, "장비창으로", function() self:OnMenu("Equip") end)
+        self.ScrollPick = 0
+        self:Show("Panel/Forge/Result", false)
+        self:DrawEnhance()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawEnhance()
+        if self.Tab ~= "enhance" then return end
+        local equip = self:EquipOf(self.EnhanceId)
+        if equip == nil then return end
+        local def = _GameData:Item(equip.itemCode)
+        self.Scrolls = {}
+        local scroll = nil
+        for _, owned in ipairs(self.Inventory) do
+            local item = _GameData:Item(owned.item_code)
+            if item ~= nil and item.scroll ~= nil and item.scroll.slot == def.slot then
+                table.insert(self.Scrolls, { code = owned.item_code, quantity = owned.quantity, item = item })
+                if owned.item_code == self.ScrollPick then scroll = item end
+            end
+        end
+        if scroll == nil then
+            self.ScrollPick = 0
+            if self.Scrolls[1] ~= nil then
+                self.ScrollPick = self.Scrolls[1].code
+                scroll = self.Scrolls[1].item
+            end
+        end
+        for i = 1, 5 do
+            local entry = self.Scrolls[i]
+            local card = "Panel/Forge/Card" .. tostring(i)
+            self:Show(card, entry ~= nil)
+            if entry ~= nil then
+                self:SetPicture(card .. "/Icon", entry.item.icon)
+                self:SetText(card .. "/Name", entry.item.name)
+                self:SetText(card .. "/Note", self:Comma(entry.quantity) .. "장 있음")
+                if entry.code == self.ScrollPick then
+                    self:SetTint(card, 1, 0.9, 0.55)
+                else
+                    self:SetTint(card, 0.87, 0.9, 0.94)
+                end
+            end
+        end
+        local empty = ""
+        if #self.Scrolls == 0 then empty = "이 장비에 쓸 주문서가 없습니다.\n잡화 상점에서 살 수 있습니다." end
+        self:SetText("Panel/Forge/Empty", empty)
+        self:SetIcon("Panel/Forge/Equip/Icon", equip.itemCode)
+        self:SetText("Panel/Forge/Name", self:EquipName(equip))
+        -- 칸 하나가 강화 한 번이다. 금색은 성공, 붉은색은 실패, 회색은 남은 횟수.
+        local used = def.upgradeSlots - equip.slotsLeft
+        for i = 1, 7 do
+            local pip = "Panel/Forge/Pip" .. tostring(i)
+            self:Show(pip, i <= def.upgradeSlots)
+            if i <= equip.upgrades then
+                self:SetTint(pip, 1, 0.82, 0.25)
+            elseif i <= used then
+                self:SetTint(pip, 0.72, 0.28, 0.26)
+            else
+                self:SetTint(pip, 0.74, 0.79, 0.85)
+            end
+        end
+        self:SetText("Panel/Forge/PipText", "성공 " .. tostring(equip.upgrades) .. "   실패 " .. tostring(used - equip.upgrades) .. "   남은 횟수 " .. tostring(equip.slotsLeft))
+        local label = "방어력 "
+        local now = equip.defense
+        local gain = 0
+        if def.slot == "weapon" then
+            label = "공격력 "
+            now = equip.attack
+        end
+        if scroll ~= nil then
+            self:SetPicture("Panel/Forge/Scroll/Icon", scroll.icon)
+            gain = scroll.scroll.attack + scroll.scroll.defense
+            self:SetFill("Panel/Forge/Rate/Fill", 440, scroll.scroll.percent / 100)
+            self:SetText("Panel/Forge/Rate/Text", "성공 확률  " .. tostring(scroll.scroll.percent) .. "%")
+        else
+            self:SetPicture("Panel/Forge/Scroll/Icon", "")
+            self:SetFill("Panel/Forge/Rate/Fill", 440, 0)
+            self:SetText("Panel/Forge/Rate/Text", "주문서를 골라 주세요")
+        end
+        self:SetText("Panel/Forge/Before", label .. tostring(now))
+        self:SetText("Panel/Forge/After", tostring(now + gain) .. "  (+" .. tostring(gain) .. ")")
+        if equip.slotsLeft <= 0 then self:SetText("Panel/Forge/Rate/Text", "강화 횟수를 모두 썼습니다") end
+        self:Show("Panel/Forge/Go", scroll ~= nil and equip.slotsLeft > 0)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnScroll(integer index)
+        if self.Scrolls[index] == nil then return end
+        self.ScrollPick = self.Scrolls[index].code
+        self:DrawEnhance()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnForge()
+        if self.ScrollPick ~= 0 and self:Press("enhance") then _GameServer:RequestEnhance(self.EnhanceId, self.ScrollPick) end
+    end
+
+    -- 강화 결과를 창 위에 잠깐 크게 보여 준다.
+    @ExecSpace("ClientOnly")
+    method void ShowForgeResult(boolean success)
+        if self.Tab ~= "enhance" then return end
+        local text = self:Find("Panel/Forge/Result/Text")
+        if text == nil then return end
+        self:Show("Panel/Forge/Result", true)
+        self.ForgeUntil = self.Clock + 1.6
+        if success then
+            text.TextComponent.Text = "강화 성공!"
+            text.TextComponent.FontColor = Color(1, 0.85, 0.3, 1)
+        else
+            text.TextComponent.Text = "강화 실패"
+            text.TextComponent.FontColor = Color(0.75, 0.78, 0.82, 1)
+        end
+    end
+
+    -- ---------- 파티 ----------
+    @ExecSpace("ClientOnly")
+    method void DrawParty(table data)
+        self.Party = data
+        self.Party.members = data.members or {}
+        if self.Tab ~= "party" then return end
+        local rows = {}
+        for _, card in ipairs(self.Party.members) do
+            local text = card.name .. "   Lv. " .. tostring(card.level)
+            if card.id == data.leader then text = text .. "   파티장" end
+            table.insert(rows, { icon = _GameData:Item(1302000).icon, text = text, gauge = card.hp / math.max(card.maxHp, 1), gaugeText = "HP " .. tostring(card.hp) .. " / " .. tostring(card.maxHp) })
+        end
+        if #rows == 0 then table.insert(rows, { text = "파티가 없습니다. 아래 사람을 초대하면 파티가 만들어집니다." }) end
+        for _, other in ipairs(data.others or {}) do
+            local id = other.id
+            table.insert(rows, { icon = _GameData:Item(1302000).icon, text = other.name .. "   Lv. " .. tostring(other.level), b = "초대", onB = function() _PartyManager:RequestInvite(id) end })
+        end
+        self:DrawList(rows, "")
+        if #self.Party.members > 0 then
+            self:SetFoot(1, "파티 나가기", function() _PartyManager:RequestLeave() end)
+        else
+            self:SetFoot(1, "", nil)
+        end
+    end
+
+    -- ---------- 판매 등록 화면 ----------
+    @ExecSpace("ClientOnly")
+    method void OpenSell(integer itemCode)
+        self.SellItem = itemCode
+        self.SellTab = self:CategoryOf(itemCode)
+        self.SellQuantity = 1
+        self.SellPrice = 100
+        self:OpenAuction(3)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawSell()
+        if self.Tab ~= "market" or self.AuctionTab ~= 3 then return end
+        local root = "Panel/Auction/Sell/"
+        if self.SellItem == 0 then
+            self:SetPicture(root .. "Icon", "")
+            self:SetText(root .. "Name", "팔 아이템을\n고르세요")
+            self:SetText(root .. "Have", "")
+            self:SetText(root .. "Count/Value", "")
+            self:SetText(root .. "Cost/Value", "")
+            self:SetText(root .. "Fee", "")
+            self:SetText(root .. "Get", "")
+            return
+        end
+        self:SetIcon(root .. "Icon", self.SellItem)
+        self:SetText(root .. "Name", self:ItemName(self.SellItem))
+        self:SetText(root .. "Have", "가진 수량 " .. self:Comma(self.SellHave) .. "개")
+        self:SetText(root .. "Count/Value", self:Comma(self.SellQuantity) .. " 개")
+        self:SetText(root .. "Cost/Value", self:Comma(self.SellPrice) .. " 메소")
+        local total = self.SellQuantity * self.SellPrice
+        local fee = math.floor(total * 5 / 100)
+        self:SetText(root .. "Fee", "수수료 5%   - " .. self:Comma(fee) .. " 메소")
+        self:SetText(root .. "Get", "받는 금액\n" .. self:Comma(total - fee) .. " 메소")
+    end
+
+    -- 화면에서 고를 수 있는 범위만 정한다. 실제 검사(가진 수량, 가격 상한)는 백엔드가 한다.
+    @ExecSpace("ClientOnly")
+    method void ChangeSell(integer quantity, integer price)
+        if self.SellItem == 0 then return end
+        self.SellQuantity = math.max(1, math.min(self.SellHave, self.SellQuantity + quantity))
+        self.SellPrice = math.max(10, self.SellPrice + price)
+        self:DrawSell()
+    end
+
+    -- 등록, 구매, 강화는 빠르게 두 번 누르면 서버에는 서로 다른 요청 두 개가 되어 매물이 두 개 오르거나 주문서가 두 장 쓰인다.
+    -- 그래서 답이 올 때까지(길어도 12초), 답이 곧바로 와도 0.5초 동안은 같은 버튼을 다시 받지 않는다.
+    @ExecSpace("ClientOnly")
+    method boolean Press(string kind)
+        if (self.Waiting[kind] or 0) > self.Clock then return false end
+        self.Waiting[kind] = self.Clock + 12
+        return true
+    end
+
+    -- ---------- 서버의 답 ----------
+    @ExecSpace("Client")
+    method void Receive(string kind, string json)
+        if not self.Bound then return end
+        if self.Waiting[kind] ~= nil then self.Waiting[kind] = math.min(self.Waiting[kind], self.Clock + 0.5) end
+        local data = _HttpService:JSONDecode(json)
+        if data.error ~= nil then
+            if kind == "state" and data.error == "NOT_READY" then return end
+            self:Toast(self:ErrorText(data.error))
+            if kind == "market" then self:SetText("Panel/Auction/Find/Empty", self:ErrorText(data.error)) end
+            if kind == "history" then self:SetText("Panel/Auction/Price/Empty", self:ErrorText(data.error)) end
+            if self.Tab ~= "" and self.Tab ~= "equip" and (kind == self.Tab or (kind == "mails" and self.Tab == "mail") or (kind == "channels" and self.Tab == "channel")) then
+                self:SetText("Panel/Hint", self:ErrorText(data.error))
+            end
+            return
+        end
+        if kind == "state" then
+            self:DrawState(data)
+        elseif kind == "gained" then
+            self:AddLog("경험치를 얻었습니다 (+" .. self:Comma(data.exp) .. ")")
+        elseif kind == "picked" then
+            if data.meso ~= nil then
+                self:AddLog("메소를 얻었습니다 (+" .. self:Comma(data.meso) .. ")")
+            else
+                self:AddLog(self:ItemName(data.code) .. " " .. tostring(data.quantity) .. "개를 얻었습니다")
+            end
+        elseif kind == "enhance" then
+            self:ShowForgeResult(data.success == true)
+            if data.success == true then
+                self:Toast("주문서가 빛나며 신비로운 힘이 장비에 깃들었습니다.")
+            else
+                self:Toast("주문서가 빛났지만 장비에는 아무 변화가 없습니다.")
+            end
+        elseif kind == "questaccept" then
+            self:Toast("퀘스트를 맡았습니다. 퀘스트 창(Q)에서 진행을 볼 수 있습니다.")
+        elseif kind == "questdone" then
+            self:Toast("퀘스트를 끝냈습니다. 보상을 받았습니다.")
+        elseif kind == "job" then
+            self:Toast("전사가 되었습니다! 스킬 창(K)에서 스킬을 배우세요.")
+        elseif kind == "shopbuy" then
+            self:Toast("샀습니다.")
+        elseif kind == "shopsell" then
+            self:Toast("팔았습니다.")
+        elseif kind == "party" then
+            self:DrawParty(data)
+        elseif kind == "invited" then
+            self:Say("파티 초대", data.name .. " 님이 파티에 초대했습니다.", "수락", function() _PartyManager:RequestAccept() end, "거절", nil)
+        elseif kind == "notice" then
+            self:Toast(data.text)
+        elseif kind == "capped" then
+            local lost = "메소"
+            if data.code ~= nil then lost = self:ItemName(data.code) end
+            self:Toast("더 가질 수 없어 받지 못했습니다: " .. lost)
+            self:AddLog("더 가질 수 없어 받지 못했습니다: " .. lost)
+        elseif kind == "hunt" then
+            local text = "사냥 성공  경험치 +" .. tostring(data.exp)
+            if data.meso > 0 then text = text .. ", 메소 +" .. tostring(data.meso) end
+            for _, item in ipairs(data.items or {}) do
+                text = text .. ", " .. self:ItemName(item.code) .. " +" .. tostring(item.quantity)
+            end
+            self:Toast(text)
+        elseif kind == "bosshit" then
+            self:Toast("보스에게 " .. tostring(data.damage) .. " 데미지를 주었습니다. (몇 초 뒤 순위에 반영됩니다)")
+        elseif kind == "market" then
+            self:DrawMarket(data)
+        elseif kind == "sell" then
+            self:Toast("거래소에 등록했습니다.")
+            -- 응답을 못 받아 다시 누른 경우에는 목록에 이미 있을 수 있다.
+            self:RemoveById(self.OwnListings, data.data.id)
+            table.insert(self.OwnListings, 1, data.data)
+            self:DrawTrades()
+        elseif kind == "history" then
+            if data.itemCode == self.MarketItem then
+                self.History = data.data
+                self:DrawHistory()
+            end
+        elseif kind == "trades" then
+            local trades = data.data or {}
+            self.OwnListings = trades.open or {}
+            self.DoneTrades = trades.done or {}
+            self:DrawTrades()
+        elseif kind == "buy" then
+            self:Toast(self:ItemName(data.data.itemCode) .. " " .. tostring(data.data.quantity) .. "개를 " .. self:Comma(data.data.paid) .. " 메소에 샀습니다.")
+            self:RemoveById(self.Listings, data.data.listingId)
+            self:DrawListings()
+        elseif kind == "cancel" then
+            self:Toast("등록을 취소했습니다. 아이템이 가방으로 돌아왔습니다.")
+            self:RemoveById(self.Listings, data.listingId)
+            self:RemoveById(self.OwnListings, data.listingId)
+            self:DrawTrades()
+            self:DrawListings()
+        elseif kind == "mails" then
+            self:DrawMails(data)
+        elseif kind == "claim" then
+            local text = "우편을 받았습니다."
+            if data.data.meso > 0 then text = text .. "  메소 +" .. self:Comma(data.data.meso) end
+            if data.data.itemCode ~= nil and data.data.quantity > 0 then
+                text = text .. "  " .. self:ItemName(data.data.itemCode) .. " +" .. tostring(data.data.quantity)
+            end
+            self:Toast(text)
+            self:RemoveById(self.Mails, data.mailId)
+            self:DrawMailRows()
+        elseif kind == "ranking" then
+            self:DrawRanking(data)
+        elseif kind == "channels" then
+            self:DrawChannels(data)
+        end
+    end
+
+    -- 서버가 보낸 캐릭터의 지금 값. 열려 있는 창도 다시 그린다.
+    @ExecSpace("ClientOnly")
+    method void DrawState(table data)
+        self.HasState = true
+        self.State = data
+        self.Meso = data.meso
+        self.Inventory = data.inventory or {}
+        -- 시험용 버튼은 서버가 켜 두었을 때만 보인다. 꺼져 있으면 눌러도 서버가 무시한다.
+        self:Show("Menu/Hunt", data.debug == true)
+        self:Show("Menu/Boss", data.debug == true)
+        if data.unsent > 0 then
+            self:SetText("Hud/Unsent", "저장 대기 중인 보상 " .. tostring(data.unsent) .. "건")
+        else
+            self:SetText("Hud/Unsent", "모든 보상이 저장되었습니다")
+        end
+        self:SetText("Quick/Slot5/Count", tostring(self:CountOf(self:HpPotion())))
+        self:SetText("Quick/Slot6/Count", tostring(self:CountOf(2000003)))
+        self:SetQuickIcon(5, _GameData:Item(self:HpPotion()).icon)
+        for index, code in ipairs({ 1001004, 1001005, 1001003 }) do
+            local shade = 0.35
+            if self:SkillLevel(code) > 0 then shade = 1 end
+            self:SetTint("Quick/Slot" .. tostring(index + 1) .. "/Icon", shade, shade, shade)
+        end
+        self:DrawBag()
+        self:DrawEquip()
+        self:DrawSkills()
+        self:DrawQuests()
+        self:DrawShop()
+        self:DrawEnhance()
+        self:SetText("Panel/Auction/Meso", self:Comma(data.meso))
+        self:DrawAuctionBag()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void RemoveById(table list, any id)
+        for index, entry in ipairs(list) do
+            if entry.id == id then
+                table.remove(list, index)
+                return
+            end
+        end
+    end
+
+    -- ---------- 가방: 종류 탭과 아이템 칸 ----------
+    -- 그림 칸에 그림을 넣는다. 빈 문자열이면 투명하게 둔다. 같은 그림이면 다시 넣지 않는다.
+    @ExecSpace("ClientOnly")
+    method void SetPicture(string path, string ruid)
+        if self.ShownIcon[path] == ruid then return end
+        local entity = self:Find(path)
+        if entity == nil or entity.SpriteGUIRendererComponent == nil then return end
+        self.ShownIcon[path] = ruid
+        if ruid == "" then
+            entity.SpriteGUIRendererComponent.Color = Color(1, 1, 1, 0)
+        else
+            entity.SpriteGUIRendererComponent.ImageRUID = ruid
+            entity.SpriteGUIRendererComponent.Color = Color(1, 1, 1, 1)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void SetIcon(string path, integer code)
+        local item = _GameData:Item(code)
+        if item == nil then
+            self:SetPicture(path, "")
+        else
+            self:SetPicture(path, item.icon)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void SetTint(string path, number r, number g, number b)
+        local entity = self:Find(path)
+        if entity ~= nil and entity.SpriteGUIRendererComponent ~= nil then
+            entity.SpriteGUIRendererComponent.Color = Color(r, g, b, 1)
+        end
+    end
+
+    -- 켜진 탭은 on 그림, 꺼진 탭은 회색 그림을 쓴다. 그림 번호는 scripts/gen-ui.ts 의 R 과 같다.
+    @ExecSpace("ClientOnly")
+    method void SetTab(string path, boolean on, string ruid)
+        if on then
+            self:SetPicture(path, ruid)
+        else
+            self:SetPicture(path, "0d2ef0f2be7846d9a1d69e95e871cd3e")
+        end
+    end
+
+    -- 큰 금액을 읽기 쉽게 적는다. 예: (12만 3,000)
+    @ExecSpace("ClientOnly")
+    method string ManText(number value)
+        if value < 10000 then return "" end
+        local eok = math.floor(value / 100000000)
+        local man = math.floor(value % 100000000 / 10000)
+        local rest = value % 10000
+        local text = ""
+        if eok > 0 then text = self:Comma(eok) .. "억" end
+        if man > 0 then
+            if text ~= "" then text = text .. " " end
+            text = text .. self:Comma(man) .. "만"
+        end
+        if eok == 0 and rest > 0 then text = text .. " " .. self:Comma(rest) end
+        return "(" .. text .. ")"
+    end
+
+    @ExecSpace("ClientOnly")
+    method string PriceText(number value)
+        local man = self:ManText(value)
+        if man == "" then return self:Comma(value) end
+        return self:Comma(value) .. "\n" .. man
+    end
+
+    @ExecSpace("ClientOnly")
+    method string AgoText(number minutes)
+        if minutes < 1 then return "방금" end
+        if minutes < 60 then return string.format("%.0f", minutes) .. "분 전" end
+        if minutes < 1440 then return string.format("%.0f", math.floor(minutes / 60)) .. "시간 전" end
+        return string.format("%.0f", math.floor(minutes / 1440)) .. "일 전"
+    end
+
+    -- 화면 속 캐릭터(장비 창, 상점)에 내 모습과 지금 입은 장비를 입힌다.
+    @ExecSpace("ClientOnly")
+    method void Dress(string path)
+        local player = _UserService.LocalPlayer
+        local avatar = self:Find(path)
+        if player == nil or avatar == nil or avatar.CostumeManagerComponent == nil then return end
+        local costume = avatar.CostumeManagerComponent
+        if self.Dressed[path] == nil then
+            self.Dressed[path] = true
+            costume.DefaultEquipUserId = player.PlayerComponent.UserId
+        end
+        for _, slot in ipairs({ "weapon", "cap" }) do
+            local equip = self:WornAt(slot)
+            local look = ""
+            if equip ~= nil then look = _GameData:Item(equip.itemCode).look or "" end
+            local category = MapleAvatarItemCategory.Cap
+            if slot == "weapon" then category = MapleAvatarItemCategory.OneHandedWeapon end
+            costume:SetEquip(category, look)
+        end
+    end
+
+    -- ---------- 아이템 설명 창 ----------
+    @ExecSpace("ClientOnly")
+    method void ShowTip(string name, integer iconCode, string req, string jobs, string body)
+        self:Show("Panel/Tip", true)
+        self:SetText("Panel/Tip/Name", name)
+        self:SetIcon("Panel/Tip/Icon", iconCode)
+        self:SetText("Panel/Tip/Req", req)
+        self:SetText("Panel/Tip/Jobs", jobs)
+        self:SetText("Panel/Tip/Body", body)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void ShowEquipTip(any equip)
+        local item = _GameData:Item(equip.itemCode)
+        local kind = "모자"
+        if item.slot == "weapon" then kind = "한손검" end
+        local body = "• 장비분류 : " .. kind .. "\n"
+        if equip.attack > 0 then
+            body = body .. "• 공격력 : +" .. tostring(equip.attack) .. self:BonusText(item.attack or 0, equip.attack) .. "\n"
+        end
+        if equip.defense > 0 then
+            body = body .. "• 물리방어력 : +" .. tostring(equip.defense) .. self:BonusText(item.defense or 0, equip.defense) .. "\n"
+        end
+        body = body .. "• 업그레이드 가능 횟수 : " .. tostring(equip.slotsLeft)
+        self:ShowTip(self:EquipName(equip), equip.itemCode, "REQ LEV : " .. tostring(item.reqLevel) .. "\nREQ STR : 0\nREQ DEX : 0\nREQ INT : 0\nREQ LUK : 0", "초보자   전사", body)
+    end
+
+    -- 강화로 오른 만큼을 (기본 + 오른 값)으로 덧붙인다.
+    @ExecSpace("ClientOnly")
+    method string BonusText(integer base, integer now)
+        if now <= base then return "" end
+        return "  (" .. tostring(base) .. " + " .. tostring(now - base) .. ")"
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OpenBag()
+        self:OpenPanel("bag", "", "")
+        self:DrawBag()
+    end
+
+    -- 고른 아이템에 맞는 아래 버튼. 장비는 입기와 강화, 소비는 사용, 나머지는 거래소.
+    @ExecSpace("ClientOnly")
+    method void DrawBagButtons()
+        if self.BagTab == 1 then
+            local equip = self:EquipOf(self.SelectedItem)
+            if equip ~= nil and equip.slot ~= nil then
+                self:SetFoot(1, "벗기", function() _GameServer:RequestUnequip(self.SelectedItem) end)
+            else
+                self:SetFoot(1, "입기", function() if self.SelectedItem ~= 0 then _GameServer:RequestEquip(self.SelectedItem) end end)
+            end
+            self:SetFoot(2, "강화", function() if self.SelectedItem ~= 0 then self:OpenEnhance(self.SelectedItem) end end)
+            self:SetFoot(3, "", nil)
+            return
+        end
+        self:SetFoot(1, "판매 등록", function() self:OnBagAction("sell") end)
+        self:SetFoot(2, "시세 보기", function() self:OnBagAction("market") end)
+        local item = _GameData:Item(self.SelectedItem)
+        if item ~= nil and (item.hp ~= nil or item.mp ~= nil) then
+            self:SetFoot(3, "사용", function() _GameServer:RequestUseItem(self.SelectedItem) end)
+        else
+            self:SetFoot(3, "", nil)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnBagTab(integer index)
+        self.BagTab = index
+        self.Scroll.bag.top = 0
+        self.SelectedItem = 0
+        self:DrawBag()
+    end
+
+    -- ---------- 스크롤 ----------
+    -- 목록의 줄 수가 바뀔 때마다 부른다. 물건이 줄어 지금 자리가 끝을 넘으면 당겨 오고, 손잡이를 그 자리에 놓는다.
+    @ExecSpace("ClientOnly")
+    method void FitScroll(string name, integer rows)
+        local scroll = self.Scroll[name]
+        scroll.rows = math.max(scroll.view, rows)
+        local last = scroll.rows - scroll.view
+        scroll.top = math.max(0, math.min(last, scroll.top))
+        self:Show(scroll.path .. "/Track/Thumb", last > 0)
+        local track = self:Find(scroll.path .. "/Track")
+        local thumb = self:Find(scroll.path .. "/Track/Thumb")
+        if last == 0 or track == nil or thumb == nil then return end
+        local room = track.UITransformComponent.RectSize.y - thumb.UITransformComponent.RectSize.y
+        thumb.UITransformComponent.anchoredPosition = Vector2(0, room / 2 - room * scroll.top / last)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void ScrollTo(string name, integer top)
+        local scroll = self.Scroll[name]
+        top = math.max(0, math.min(scroll.rows - scroll.view, top))
+        if top == scroll.top then return end
+        scroll.top = top
+        if name == "bag" then
+            self:DrawBag()
+        else
+            self:DrawShopSide(name, self.ShopRows[name])
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void ScrollBy(string name, integer step)
+        self:ScrollTo(name, self.Scroll[name].top + step)
+    end
+
+    -- 스크롤바의 길을 누르거나 끌면 손잡이의 가운데가 그 자리로 온다.
+    @ExecSpace("ClientOnly")
+    method void OnScrollTouch(string name, Vector2 point)
+        local scroll = self.Scroll[name]
+        local last = scroll.rows - scroll.view
+        if last == 0 then return end
+        local track = self:Find(scroll.path .. "/Track").UITransformComponent
+        local room = track.RectSize.y - self:Find(scroll.path .. "/Track/Thumb").UITransformComponent.RectSize.y
+        local y = _UILogic:ScreenToLocalUIPosition(point, track).y
+        self:ScrollTo(name, math.floor((room / 2 - y) / room * last + 0.5))
+    end
+
+    -- 휠은 한 칸에 한 줄이다. 상점에서는 마우스가 있는 쪽의 목록이 움직인다.
+    @ExecSpace("ClientOnly")
+    method void OnWheel(number delta)
+        if delta == 0 or (self.Tab ~= "bag" and self.Tab ~= "shop") then return end
+        local step = 1
+        if delta > 0 then step = -1 end
+        local x = _UILogic:ScreenToUIPosition(_InputService:GetCursorPosition()).x
+        if self.Tab == "bag" then
+            self:ScrollBy("bag", step)
+        elseif x < 0 then
+            self:ScrollBy("Buy", step)
+        else
+            self:ScrollBy("Own", step)
+        end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnSlot(integer index)
+        local item = self.SlotItems[index]
+        if item == nil then return end
+        self.SelectedItem = item.code
+        self:DrawBag()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnBagAction(string action)
+        local have = 0
+        for _, item in ipairs(self.Inventory) do
+            if item.item_code == self.SelectedItem then have = item.quantity end
+        end
+        if self.SelectedItem == 0 or have <= 0 then
+            self:Toast("먼저 아이템 칸을 눌러 고르세요.")
+            return
+        end
+        if action == "sell" then
+            self:OpenSell(self.SelectedItem)
+        else
+            self:OpenMarket(self.SelectedItem)
+        end
+    end
+
+    -- 가방 탭의 순서(1 장비, 2 소비, 3 기타, 4 설치, 5 캐시). 아이템 번호의 백만 자리는 3이 설치, 4가 기타다.
+    @ExecSpace("ClientOnly")
+    method integer CategoryOf(integer code)
+        local kind = math.floor(code / 1000000)
+        if kind == 3 then return 4 end
+        if kind == 4 then return 3 end
+        return kind
+    end
+
+    -- 아이템 번호의 백만 자리가 종류다(1 장비, 2 소비, 3 설치, 4 기타, 5 캐시).
+    -- 8줄(32칸)이 보인다. 장비를 가질 수 있는 만큼(64칸, 16줄)은 늘 내려 볼 수 있고, 그보다 많으면 줄이 늘어난다.
+    @ExecSpace("ClientOnly")
+    method void DrawBag()
+        if self.Tab ~= "bag" then return end
+        self:ClearRows(1)
+        self:SetText("Panel/Grid/Meso", self:Comma(self.Meso) .. " 메소")
+        for i = 1, 5 do self:SetTab("Panel/Grid/Tab" .. tostring(i), i == self.BagTab, "0eae25782610411cb7dbd1eab236896f") end
+        local entries = {}
+        local selectedHave = 0
+        if self.BagTab == 1 and self.State ~= nil then
+            for _, equip in ipairs(self.State.equipment or {}) do
+                local mark = ""
+                if equip.slot ~= nil then mark = "E" end
+                table.insert(entries, { code = equip.id, icon = equip.itemCode, have = mark })
+                if equip.id == self.SelectedItem then selectedHave = 1 end
+            end
+        end
+        for _, item in ipairs(self.Inventory) do
+            if self.BagTab ~= 1 and self:CategoryOf(item.item_code) == self.BagTab then
+                table.insert(entries, { code = item.item_code, icon = item.item_code, have = item.quantity })
+                if item.item_code == self.SelectedItem then selectedHave = item.quantity end
+            end
+        end
+        if selectedHave == 0 then self.SelectedItem = 0 end
+        self:FitScroll("bag", math.ceil(math.max(#entries, _GameData.MaxEquipment) / 4))
+        self.SlotItems = {}
+        for i = 1, self.SlotCount do self.SlotItems[i] = entries[self.Scroll.bag.top * 4 + i] end
+        -- 칸은 32개이고 칸마다 그림, 수량, 바탕색을 고친다. 매번 전부 고치면 한 번의 처리에 일이 너무 많아
+        -- Maker 에서 그리다 말고 끊기는 일이 있었다. 그래서 칸마다 지금 보여 주는 내용을 적어 두고, 달라진 칸만 고친다.
+        -- 처음에는 모든 칸이 비어 있다(화면 파일의 처음 모습과 같다).
+        for i = 1, self.SlotCount do
+            local item = self.SlotItems[i]
+            local key = "empty"
+            if item ~= nil then
+                key = tostring(item.code) .. ":" .. tostring(item.icon) .. ":" .. tostring(item.have)
+                if item.code == self.SelectedItem then key = key .. ":selected" end
+            end
+            if (self.SlotShown[i] or "empty") ~= key then
+                self.SlotShown[i] = key
+                local slot = "Panel/Grid/Slot" .. tostring(i)
+                if item == nil then
+                    self:SetIcon(slot .. "/Icon", 0)
+                    self:SetText(slot .. "/Count", "")
+                    self:SetTint(slot, 0.88, 0.88, 0.88)
+                else
+                    self:SetIcon(slot .. "/Icon", item.icon)
+                    self:SetText(slot .. "/Count", tostring(item.have))
+                    if item.code == self.SelectedItem then
+                        self:SetTint(slot, 0.55, 0.82, 0.96)
+                    else
+                        self:SetTint(slot, 0.88, 0.88, 0.88)
+                    end
+                end
+            end
+        end
+        self:DrawBagButtons()
+        if self.SelectedItem == 0 then
+            self:Show("Panel/Tip", false)
+            return
+        end
+        if self.BagTab == 1 then
+            self:ShowEquipTip(self:EquipOf(self.SelectedItem))
+            return
+        end
+        local item = _GameData:Item(self.SelectedItem)
+        local desc = ""
+        local kinds = { "장비", "소비", "기타", "설치", "캐시" }
+        if item ~= nil then desc = item.desc .. "\n\n상점 판매가  " .. self:Comma(item.sell) .. " 메소" end
+        self:ShowTip(self:ItemName(self.SelectedItem), self.SelectedItem, "분류 : " .. kinds[self.BagTab] .. "\n가진 수량 : " .. self:Comma(selectedHave) .. "개", "", desc)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawMarket(table data)
+        if self.Tab ~= "market" or data.itemCode ~= self.MarketItem then return end
+        self.Listings = data.data or {}
+        self.MarketMe = data.me
+        self:DrawListings()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawListings()
+        if self.Tab ~= "market" or self.AuctionTab ~= 1 then return end
+        local picked = nil
+        for i = 1, 8 do
+            local listing = self.Listings[i]
+            local row = "Panel/Auction/Find/Row" .. tostring(i)
+            self:Show(row, listing ~= nil)
+            if listing ~= nil then
+                self:SetIcon(row .. "/Icon", listing.itemCode)
+                self:SetText(row .. "/Name", self:ItemName(listing.itemCode))
+                self:SetText(row .. "/Count", self:Comma(listing.quantity))
+                self:SetText(row .. "/Unit", self:PriceText(listing.unitPrice))
+                self:SetText(row .. "/Total", self:PriceText(listing.quantity * listing.unitPrice))
+                local seller = listing.sellerName or ""
+                if listing.sellerId == self.MarketMe then seller = "나" end
+                self:SetText(row .. "/Seller", seller)
+                if listing.id == self.ListingPick then
+                    picked = listing
+                    self:SetTint(row, 0.13, 0.53, 0.58)
+                else
+                    self:SetTint(row, 0.2, 0.2, 0.2)
+                end
+            end
+        end
+        local empty = ""
+        if #self.Listings == 0 then empty = "올라온 매물이 없습니다." end
+        self:SetText("Panel/Auction/Find/Empty", empty)
+        local text = "살 매물을 눌러 고르세요."
+        local label = "구매하기"
+        if picked ~= nil then
+            text = self:ItemName(picked.itemCode) .. " " .. self:Comma(picked.quantity) .. "개   " .. self:Comma(picked.quantity * picked.unitPrice) .. " 메소"
+            if picked.sellerId == self.MarketMe then label = "등록 취소" end
+        end
+        self:SetText("Panel/Auction/Find/Picked", text)
+        self:SetText("Panel/Auction/Find/Buy", label)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnListing(integer index)
+        local listing = self.Listings[index]
+        if listing == nil then return end
+        self.ListingPick = listing.id
+        self:DrawListings()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnBuy()
+        for _, listing in ipairs(self.Listings) do
+            if listing.id == self.ListingPick then
+                if listing.sellerId == self.MarketMe then
+                    _GameServer:RequestCancel(listing.id)
+                else
+                    if self:Press("buy") then _GameServer:RequestBuy(listing.id) end
+                end
+                return
+            end
+        end
+        self:Toast("먼저 살 매물을 눌러 고르세요.")
+    end
+
+    -- 시세: 요약 네 칸과 최근 거래 12건의 막대. 왼쪽이 오래된 거래다.
+    @ExecSpace("ClientOnly")
+    method void DrawHistory()
+        if self.Tab ~= "market" or self.AuctionTab ~= 2 then return end
+        local data = self.History or {}
+        local trades = data.trades or {}
+        local root = "Panel/Auction/Price/"
+        local function meso(value)
+            if value == nil then return "-" end
+            return self:Comma(value) .. " 메소"
+        end
+        self:SetText(root .. "Card1/Value", meso(data.average))
+        self:SetText(root .. "Card2/Value", meso(data.low))
+        self:SetText(root .. "Card3/Value", meso(data.high))
+        local last = "-"
+        if trades[1] ~= nil then last = self:AgoText(trades[1].minutesAgo) end
+        self:SetText(root .. "Card4/Value", last)
+        self:SetText(root .. "Heading", self:ItemName(self.MarketItem) .. "의 최근 거래 가격 (개당)")
+        local top = 1
+        for i = 1, 12 do
+            if trades[i] ~= nil then top = math.max(top, trades[i].unitPrice) end
+        end
+        for i = 1, 12 do
+            local trade = nil
+            if #trades >= i then trade = trades[math.min(#trades, 12) - i + 1] end
+            local index = tostring(i)
+            self:Show(root .. "Bar" .. index, trade ~= nil)
+            local cost = ""
+            local when = ""
+            if trade ~= nil then
+                local bar = self:Find(root .. "Bar" .. index)
+                local size = bar.UITransformComponent.RectSize
+                bar.UITransformComponent.RectSize = Vector2(size.x, math.max(6, 420 * trade.unitPrice / top))
+                cost = self:Comma(trade.unitPrice)
+                when = self:Comma(trade.quantity) .. "개\n" .. self:AgoText(trade.minutesAgo)
+            end
+            self:SetText(root .. "Cost" .. index, cost)
+            self:SetText(root .. "When" .. index, when)
+        end
+        local empty = ""
+        if #trades == 0 then empty = "아직 팔린 기록이 없습니다." end
+        self:SetText(root .. "Empty", empty)
+    end
+
+    -- 판매 탭의 내 매물과 완료 탭의 끝난 거래
+    @ExecSpace("ClientOnly")
+    method void DrawTrades()
+        if self.Tab ~= "market" or self.AuctionTab < 3 then return end
+        local empty = ""
+        if self.AuctionTab == 3 then
+            for i = 1, 8 do
+                local listing = self.OwnListings[i]
+                local row = "Panel/Auction/Sell/Row" .. tostring(i)
+                self:Show(row, listing ~= nil)
+                if listing ~= nil then
+                    self:SetIcon(row .. "/Icon", listing.itemCode)
+                    self:SetText(row .. "/Name", self:ItemName(listing.itemCode))
+                    self:SetText(row .. "/Count", self:Comma(listing.quantity))
+                    self:SetText(row .. "/Unit", self:Comma(listing.unitPrice))
+                    self:SetText(row .. "/Total", self:Comma(listing.quantity * listing.unitPrice))
+                    self:SetText(row .. "/Act", "등록 취소")
+                end
+            end
+            if #self.OwnListings == 0 then empty = "팔고 있는 아이템이 없습니다." end
+            self:SetText("Panel/Auction/Sell/Empty", empty)
+            return
+        end
+        for i = 1, 8 do
+            local trade = self.DoneTrades[i]
+            local row = "Panel/Auction/Done/Row" .. tostring(i)
+            self:Show(row, trade ~= nil)
+            if trade ~= nil then
+                self:SetIcon(row .. "/Icon", trade.itemCode)
+                self:SetText(row .. "/Name", self:ItemName(trade.itemCode))
+                self:SetText(row .. "/Count", self:Comma(trade.quantity))
+                self:SetText(row .. "/Unit", self:PriceText(trade.unitPrice))
+                self:SetText(row .. "/When", self:AgoText(trade.minutesAgo))
+                if trade.kind == "sold" then
+                    self:SetText(row .. "/Kind", "판매")
+                    self:SetText(row .. "/Total", "+ " .. self:Comma(trade.amount))
+                else
+                    self:SetText(row .. "/Kind", "구매")
+                    self:SetText(row .. "/Total", "- " .. self:Comma(trade.amount))
+                end
+            end
+        end
+        if #self.DoneTrades == 0 then empty = "끝난 거래가 없습니다." end
+        self:SetText("Panel/Auction/Done/Empty", empty)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnOwnListing(integer index)
+        local listing = self.OwnListings[index]
+        if listing ~= nil then _GameServer:RequestCancel(listing.id) end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnSellTab(integer index)
+        self.SellTab = index
+        self:DrawAuctionBag()
+    end
+
+    -- 판매 탭의 가방. 장비는 거래소에 올릴 수 없으므로 소비, 기타, 설치, 캐시만 있다.
+    @ExecSpace("ClientOnly")
+    method void DrawAuctionBag()
+        if self.Tab ~= "market" or self.AuctionTab ~= 3 then return end
+        for i = 1, 4 do self:SetTab("Panel/Auction/Sell/Tab" .. tostring(i), i + 1 == self.SellTab, "0475a7004a5547a3af34d6e4cac81d76") end
+        self.SellSlots = {}
+        self.SellHave = 0
+        for _, owned in ipairs(self.Inventory) do
+            if self:CategoryOf(owned.item_code) == self.SellTab and #self.SellSlots < self.SellSlotCount then table.insert(self.SellSlots, owned) end
+            if owned.item_code == self.SellItem then self.SellHave = owned.quantity end
+        end
+        if self.SellHave <= 0 then self.SellItem = 0 end
+        self.SellQuantity = math.max(1, math.min(self.SellHave, self.SellQuantity))
+        -- 아이템 창처럼 달라진 칸만 고친다.
+        for i = 1, self.SellSlotCount do
+            local owned = self.SellSlots[i]
+            local slot = "Panel/Auction/Sell/Slot" .. tostring(i)
+            local key = "empty"
+            if owned ~= nil then
+                key = tostring(owned.item_code) .. ":" .. tostring(owned.quantity)
+                if owned.item_code == self.SellItem then key = key .. ":selected" end
+            end
+            if (self.SlotShown[slot] or "empty") ~= key then
+                self.SlotShown[slot] = key
+                self:SetTint(slot, 0.82, 0.82, 0.82)
+                if owned == nil then
+                    self:SetPicture(slot .. "/Icon", "")
+                    self:SetText(slot .. "/Count", "")
+                else
+                    self:SetIcon(slot .. "/Icon", owned.item_code)
+                    self:SetText(slot .. "/Count", self:Comma(owned.quantity))
+                    if owned.item_code == self.SellItem then self:SetTint(slot, 0.35, 0.78, 0.82) end
+                end
+            end
+        end
+        self:DrawSell()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnSellSlot(integer index)
+        local owned = self.SellSlots[index]
+        if owned == nil then return end
+        self.SellItem = owned.item_code
+        self.SellQuantity = 1
+        self.SellPrice = 100
+        self:DrawAuctionBag()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnSell()
+        if self.SellItem == 0 then
+            self:Toast("먼저 팔 아이템을 눌러 고르세요.")
+            return
+        end
+        if not self:Press("sell") then return end
+        _GameServer:RequestSell(self.SellItem, self.SellQuantity, self.SellPrice)
+    end
+
+    -- ---------- 장비와 능력치 ----------
+    @ExecSpace("ClientOnly")
+    method any WornAt(string slot)
+        if self.State == nil then return nil end
+        for _, equip in ipairs(self.State.equipment or {}) do
+            if equip.slot == slot then return equip end
+        end
+        return nil
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnEquipSlot(string slot)
+        self.EquipPick = slot
+        self:DrawEquip()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawEquip()
+        if self.Tab ~= "equip" or self.State == nil then return end
+        local player = _UserService.LocalPlayer
+        if player == nil or player.PlayerCharacter == nil then return end
+        local me = player.PlayerCharacter
+        self:Dress("Panel/Equip/Avatar")
+        for _, slot in ipairs({ "weapon", "cap" }) do
+            local equip = self:WornAt(slot)
+            local path = "Panel/Equip/" .. slot
+            self:Show(path .. "/Label", equip == nil)
+            if equip ~= nil then
+                self:SetIcon(path .. "/Icon", equip.itemCode)
+                self:SetTint(path, 0.95, 0.95, 0.95)
+            else
+                self:SetPicture(path .. "/Icon", "")
+                self:SetTint(path, 0.79, 0.79, 0.79)
+            end
+            if slot == self.EquipPick then self:SetTint(path, 0.55, 0.82, 0.96) end
+        end
+        local job = "초보자"
+        if me.Job == 100 then job = "전사" end
+        self:SetText("Panel/Equip/Name", player.PlayerComponent.Nickname)
+        local stats = _PlayerStatsLogic:derive({ level = me.Level, job = me.Job })
+        local rows = {
+            { "레벨", tostring(me.Level) }, { "직업", job },
+            { "HP", self:Comma(me.Hp) .. " / " .. self:Comma(me.MaxHp) }, { "MP", self:Comma(me.Mp) .. " / " .. self:Comma(me.MaxMp) },
+            { "공격력", self:Comma(me.Attack) }, { "방어력", self:Comma(me.Defense) },
+            { "명중률", tostring(stats.accuracy) }, { "회피율", tostring(stats.avoid) },
+            { "치명타", string.format("%.0f%%", stats.critRate * 100) },
+        }
+        for i, row in ipairs(rows) do
+            self:SetText("Panel/Stat/Stat" .. tostring(i) .. "/Name", row[1])
+            self:SetText("Panel/Stat/Stat" .. tostring(i) .. "/Value", row[2])
+        end
+        local picked = self:WornAt(self.EquipPick)
+        self:SetFoot(3, "", nil)
+        if picked == nil then
+            self:Show("Panel/Tip", false)
+            return
+        end
+        local equipId = picked.id
+        self:ShowEquipTip(picked)
+        self:SetFoot(1, "벗기", function() _GameServer:RequestUnequip(equipId) end)
+        self:SetFoot(2, "강화", function() self:OpenEnhance(equipId) end)
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OpenEquipBag()
+        self.BagTab = 1
+        self.Scroll.bag.top = 0
+        self.SelectedItem = 0
+        self:OpenBag()
+    end
+
+    -- ---------- 우편함 ----------
+    @ExecSpace("ClientOnly")
+    method void DrawMails(table data)
+        self.Mails = data.data or {}
+        if self.Tab == "mail" then self:SetText("Panel/Hint", "") end
+        self:DrawMailRows()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnMail(integer index)
+        if self.Mails[index] == nil then return end
+        self.MailPick = self.Mails[index].id
+        self:DrawMailRows()
+    end
+
+    @ExecSpace("ClientOnly")
+    method void OnClaim()
+        if self.MailPick ~= 0 then _GameServer:RequestClaim(self.MailPick) end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawMailRows()
+        if self.Tab ~= "mail" then return end
+        local picked = nil
+        for _, mail in ipairs(self.Mails) do
+            if mail.id == self.MailPick then picked = mail end
+        end
+        if picked == nil then picked = self.Mails[1] end
+        self.MailPick = 0
+        if picked ~= nil then self.MailPick = picked.id end
+        for i = 1, 8 do
+            local mail = self.Mails[i]
+            local row = "Panel/Post/Row" .. tostring(i)
+            self:Show(row, mail ~= nil)
+            if mail ~= nil then
+                self:SetText(row .. "/Title", mail.title)
+                self:SetText(row .. "/Days", tostring(mail.days_left) .. "일 뒤 사라짐")
+                if mail == picked then
+                    self:SetTint(row, 1, 0.9, 0.55)
+                else
+                    self:SetTint(row, 0.87, 0.9, 0.94)
+                end
+            end
+        end
+        local letter = "Panel/Post/Letter/"
+        local has = picked ~= nil
+        for _, name in ipairs({ "Title", "Line", "Body", "GiftTitle", "Gift1", "Gift2", "Claim" }) do self:Show(letter .. name, has) end
+        self:Show(letter .. "Empty", not has)
+        self:SetText(letter .. "Empty", "받을 우편이 없습니다.")
+        if not has then return end
+        self:SetText(letter .. "Title", picked.title)
+        self:SetText(letter .. "Body", "모험가님께 보상이 도착했습니다.\n아래 첨부를 받으면 가방과 메소에 바로 들어갑니다.\n\n보관 기간  " .. tostring(picked.days_left) .. "일")
+        local gifts = {}
+        if picked.meso > 0 then table.insert(gifts, { icon = _GameData:Asset("meso3"), text = self:Comma(picked.meso) .. "\n메소" }) end
+        if picked.item_code ~= nil and picked.quantity > 0 then
+            local item = _GameData:Item(picked.item_code)
+            local icon = ""
+            if item ~= nil then icon = item.icon end
+            table.insert(gifts, { icon = icon, text = self:ItemName(picked.item_code) .. "\n" .. self:Comma(picked.quantity) .. "개" })
+        end
+        for i = 1, 2 do
+            local gift = gifts[i]
+            self:Show(letter .. "Gift" .. tostring(i), gift ~= nil)
+            if gift ~= nil then
+                self:SetPicture(letter .. "Gift" .. tostring(i) .. "/Icon", gift.icon)
+                self:SetText(letter .. "Gift" .. tostring(i) .. "/Text", gift.text)
+            end
+        end
+    end
+
+    -- ---------- 랭킹 ----------
+    @ExecSpace("ClientOnly")
+    method void OnRankTab(integer index)
+        self.RankTab = index
+        if self.Ranks ~= nil then self:DrawRanking(self.Ranks) end
+    end
+
+    @ExecSpace("ClientOnly")
+    method void DrawRanking(table data)
+        self.Ranks = data
+        if self.Tab ~= "ranking" then return end
+        self:SetText("Panel/Hint", "")
+        for i = 1, 2 do
+            self:SetTab("Panel/Rank/Tab" .. tostring(i), i == self.RankTab, "0eae25782610411cb7dbd1eab236896f")
+        end
+        local list = data.levels or {}
+        if self.RankTab == 2 then list = data.boss or {} end
+        local mine = "내 순위  -"
+        if self.RankTab == 1 and data.myRank ~= nil then
+            mine = "내 순위  " .. tostring(data.myRank) .. "위"
+            if self.State ~= nil then mine = mine .. "     Lv. " .. tostring(self.State.level) end
+        end
+        for i = 1, 8 do
+            local entry = list[i]
+            local path = "Panel/Rank/Top" .. tostring(i)
+            if i > 3 then path = "Panel/Rank/Row" .. tostring(i - 3) end
+            if i > 3 then self:Show(path, entry ~= nil) end
+            local name = "-"
+            local value = ""
+            local icon = ""
+            if entry ~= nil then
+                name = tostring(entry.name)
+                if self.RankTab == 1 then
+                    local job = "초보자"
+                    icon = _GameData:Item(1302000).icon
+                    if entry.job == 100 then
+                        job = "전사"
+                        icon = _GameData:Item(1302008).icon
+                    end
+                    value = "Lv. " .. tostring(entry.level) .. "  " .. job
+                else
+                    value = self:Comma(entry.damage)
+                    icon = _GameData:Item(4000040).icon
+                    if entry.characterId == data.me then mine = "내 순위  " .. tostring(entry.rank) .. "위     데미지 " .. self:Comma(entry.damage) end
+                end
+                if entry.characterId == data.me then name = name .. " (나)" end
+            end
+            if i > 3 then self:SetText(path .. "/No", tostring(i)) end
+            self:SetText(path .. "/Name", name)
+            self:SetText(path .. "/Value", value)
+            self:SetPicture(path .. "/Icon", icon)
+        end
+        self:SetText("Panel/Rank/Mine/Text", mine)
+    end
+
+    -- ---------- 채널 ----------
+    @ExecSpace("ClientOnly")
+    method void DrawChannels(table data)
+        if self.Tab ~= "channel" then return end
+        self:SetText("Panel/Hint", "막대는 채널별 접속 인원입니다. 노란 칸이 지금 있는 채널입니다.")
+        for i = 1, 20 do
+            local entry = (data.data or {})[i]
+            local cell = "Panel/Channels/Ch" .. tostring(i)
+            self:Show(cell, entry ~= nil)
+            if entry ~= nil then
+                local name = "채널 " .. tostring(entry.channel)
+                if entry.channel == data.channel then
+                    name = name .. " ◀"
+                    self:SetTint(cell, 1, 0.9, 0.55)
+                else
+                    self:SetTint(cell, 0.87, 0.9, 0.94)
+                end
+                self:SetText(cell .. "/Name", name)
+                self:SetText(cell .. "/Count", tostring(entry.players) .. "명")
+                self:SetFill(cell .. "/Bar/Fill", 184, math.min(entry.players / 100, 1))
+            end
+        end
+    end
+
+end

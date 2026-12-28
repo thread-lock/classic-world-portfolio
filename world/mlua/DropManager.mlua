@@ -1,0 +1,122 @@
+-- 몬스터를 잡았을 때의 경험치 분배와, 바닥에 떨어지는 메소와 아이템.
+--
+-- 경험치는 잡는 순간 주고, 메소와 아이템은 바닥에 떨어뜨린 뒤 주워야 받는다. 누가 언제 주울 수 있는지는
+-- generated/GroundItemsLogic.mlua 가 정한다(원본 world/logic/ground_items.lua, 테스트 있음).
+-- 줍는 순간 BackendClient 의 보상 묶음에 들어가므로, 월드 서버가 죽어도 기록에서 되살아난다. 아직 줍지 않은 것은 사라진다.
+@Logic
+script DropManager extends Logic
+
+    property any Ground = nil
+    -- 바닥 아이템 번호 → 화면에 보이는 엔티티
+    property any Shown = nil
+    property number NextSweep = 0
+
+    @ExecSpace("ServerOnly")
+    method void OnBeginPlay()
+        self.Ground = _GroundItemsLogic:new()
+        self.Shown = {}
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Reward(string killerId, Entity monster, table def)
+        local mapName = monster.CurrentMapName
+        self:ShareExp(killerId, mapName, def)
+        local items = {}
+        for _, drop in ipairs(def.drops) do
+            table.insert(items, { code = drop.itemCode, chance = drop.chance, min = 1, max = 1 })
+        end
+        local drops = _DropLogic:roll({ meso = { chance = def.mesoChance or 0.8, min = def.meso[1], max = def.meso[2] }, items = items }, function() return math.random() end, nil)
+        local list = {}
+        if drops.meso > 0 then table.insert(list, { meso = drops.meso }) end
+        for _, item in ipairs(drops.items) do table.insert(list, { code = item.code, quantity = item.quantity }) end
+        local pos = monster.TransformComponent.WorldPosition
+        for index, item in ipairs(list) do
+            -- 여러 개면 옆으로 나란히 놓는다.
+            item.map = mapName
+            item.x = pos.x + (index - (#list + 1) / 2) * 0.3
+            item.y = pos.y
+            _GroundItemsLogic:add(self.Ground, item, killerId, _BackendClient.Clock)
+            self:Show(item, monster)
+        end
+        if #list > 0 then _WorldFx:Sound(mapName, _GameData:Asset("dropItem"), 0.6) end
+    end
+
+    -- 같은 맵에 있는 파티원과 나눈다. 파티가 없으면 혼자 다 받는다.
+    @ExecSpace("ServerOnly")
+    method void ShareExp(string killerId, string mapName, table def)
+        local members = {}
+        local ids = _PartyManager:MembersOf(killerId)
+        for _, userId in ipairs(ids) do
+            local character = _GameServer:CharacterOf(userId)
+            local entity = _UserService:GetUserEntityByUserId(userId)
+            if character ~= nil and isvalid(entity) and entity.CurrentMapName == mapName and entity.PlayerCharacter:IsAlive() then
+                table.insert(members, { id = userId, level = character.level })
+            end
+        end
+        if #members <= 1 then
+            _BackendClient:RewardKill(killerId, def.exp, { meso = 0, items = {} })
+            return
+        end
+        for userId, amount in pairs(_ExpLogic:partyShare(members, def.exp, def.level, nil)) do
+            _BackendClient:RewardKill(userId, amount, { meso = 0, items = {} })
+        end
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Show(table item, Entity near)
+        local ruid = ""
+        if item.meso ~= nil then
+            ruid = _GameData:Asset("meso1")
+            if item.meso >= 50 then ruid = _GameData:Asset("meso2") end
+            if item.meso >= 500 then ruid = _GameData:Asset("meso3") end
+        else
+            ruid = _GameData:Item(item.code).icon
+        end
+        local entity = _SpawnService:SpawnByModelId("mapobject", "drop" .. tostring(item.id), Vector3(item.x, item.y + 0.18, 0), near.CurrentMap)
+        if entity == nil then return end
+        entity.SpriteRendererComponent.SpriteRUID = ruid
+        entity.SpriteRendererComponent.SortingLayer = near.SpriteRendererComponent.SortingLayer
+        entity.SpriteRendererComponent.OrderInLayer = 5
+        entity:AddComponent("TweenFloatingComponent")
+        if entity.TweenFloatingComponent ~= nil then
+            entity.TweenFloatingComponent.Amplitude = 0.08
+            entity.TweenFloatingComponent.OneCycleTime = 0.7
+        end
+        self.Shown[item.id] = entity
+    end
+
+    @ExecSpace("ServerOnly")
+    method void Hide(integer id)
+        local entity = self.Shown[id]
+        self.Shown[id] = nil
+        if isvalid(entity) then _EntityService:Destroy(entity) end
+    end
+
+    -- 줍기. 자리는 서버가 아는 위치로 확인한다. 클라이언트가 보낸 위치나 아이템 번호는 받지 않는다.
+    @ExecSpace("ServerOnly")
+    method void PickUp(string userId, Entity player)
+        local pos = player.TransformComponent.WorldPosition
+        local who = { userId = userId, map = player.CurrentMapName, x = pos.x, y = pos.y, friends = _PartyManager:FriendsOf(userId) }
+        -- 장비 칸이 가득 찼으면 장비는 바닥에 남긴다. 주우면 저장할 때 빠져서 사라진다.
+        who.noEquip = _GameServer:EquipmentFull(_GameServer:CharacterOf(userId))
+        local item = _GroundItemsLogic:pick(self.Ground, who, _BackendClient.Clock)
+        if item == nil then
+            if who.skipped == true then _GameServer:Reply(userId, "pickup", { error = "EQUIPMENT_FULL" }) end
+            return
+        end
+        self:Hide(item.id)
+        local got = { meso = item.meso or 0, items = {} }
+        if item.code ~= nil then got.items = { { code = item.code, quantity = item.quantity } } end
+        _BackendClient:RewardKill(userId, 0, got)
+        _WorldFx:SoundTo(userId, "pickUp")
+        _GameServer:Reply(userId, "picked", { meso = item.meso, code = item.code, quantity = item.quantity })
+    end
+
+    @ExecSpace("ServerOnly")
+    method void OnUpdate(number delta)
+        if self.Ground == nil or _BackendClient.Clock < self.NextSweep then return end
+        self.NextSweep = _BackendClient.Clock + 1
+        for _, item in ipairs(_GroundItemsLogic:expire(self.Ground, _BackendClient.Clock)) do self:Hide(item.id) end
+    end
+
+end

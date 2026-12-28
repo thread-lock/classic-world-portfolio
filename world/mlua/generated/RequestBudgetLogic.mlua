@@ -1,0 +1,53 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/request_budget.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script RequestBudgetLogic extends Logic
+
+    property number TOTAL = 115
+    property number USER = 60
+    property number USER_EACH = 20
+    property number BACKGROUND = 100
+    property number JOIN = 70
+    property number JOIN_TOTAL = 105
+
+    method any new()
+      return { sent = {} }
+    end
+
+    method any used(any b, any now)
+      local kept, user = {}, 0
+      for _, r in ipairs(b.sent) do
+        if now - r.at <= 60 then
+          kept[#kept + 1] = r
+          if r.who ~= nil then user = user + 1 end
+        end
+      end
+      b.sent = kept
+      return { total = #kept, user = user, background = #kept - user }
+    end
+
+    method any allowsUser(any b, any now, any who)
+      local used = self:used(b, now)
+      local mine = 0
+      for _, r in ipairs(b.sent) do
+        if r.who == who then mine = mine + 1 end
+      end
+      return used.total < self.TOTAL and used.user < self.USER and mine < self.USER_EACH
+    end
+
+    method any allowsBackground(any b, any now)
+      local used = self:used(b, now)
+      return used.total < self.TOTAL and used.background < self.BACKGROUND
+    end
+
+    method any allowsJoin(any b, any now)
+      local used = self:used(b, now)
+      return used.total < self.JOIN_TOTAL and used.background < self.JOIN
+    end
+
+    method void note(any b, any now, any who)
+      b.sent[#b.sent + 1] = { at = now, who = who }
+    end
+
+end

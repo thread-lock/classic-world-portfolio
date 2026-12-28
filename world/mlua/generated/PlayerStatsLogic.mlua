@@ -1,0 +1,41 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/player_stats.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script PlayerStatsLogic extends Logic
+
+    property number WARRIOR = 100
+    property number WARRIOR_LEVEL = 10
+
+    method any derive(any p)
+      local level = p.level
+      local maxHp = 50 + 14 * (level - 1)
+      if p.job == self.WARRIOR then
+        maxHp = maxHp + 200 + 10 * math.max(level - self.WARRIOR_LEVEL, 0)
+      end
+      maxHp = math.floor(maxHp * (100 + (p.hpPercent or 0)) / 100)
+      return {
+        maxHp = maxHp,
+        maxMp = 30 + 8 * (level - 1),
+        attack = math.floor(8 + level * 1.5 + (p.weaponAttack or 0) * (1 + level * 0.04)),
+        defense = 2 + level + (p.equipDefense or 0) + (p.buffDefense or 0),
+        accuracy = 10 + level,
+        avoid = math.floor(level / 5),
+        mastery = 0.5,
+        critRate = 0.05,
+      }
+    end
+
+    method any skillValue(any pair, any level)
+      if pair == nil then return 0 end
+      return math.floor(pair[1] + pair[2] * level)
+    end
+
+    method any skillPoints(any job, any level, any skills)
+      if job ~= self.WARRIOR then return 0 end
+      local left = 1 + 3 * math.max(level - self.WARRIOR_LEVEL, 0)
+      for _, skill in ipairs(skills) do left = left - skill.level end
+      return math.max(left, 0)
+    end
+
+end

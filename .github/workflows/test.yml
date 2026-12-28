@@ -1,0 +1,22 @@
+# 저장소에 올리면 자동으로 도는 검사. 로컬에서 쓰는 명령과 같다.
+# 내장 PostgreSQL / Redis 를 Windows 에서만 확인했으므로 같은 운영체제에서 돌린다.
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check:mlua

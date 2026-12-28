@@ -1,0 +1,39 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/combat.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script CombatLogic extends Logic
+
+    method any clamp(any v, any lo, any hi)
+      if v < lo then return lo end
+      if v > hi then return hi end
+      return v
+    end
+
+    method any hitChance(any accuracy, any avoid)
+      return self:clamp(1 - (avoid - accuracy) / 100, 0.1, 1)
+    end
+
+    method any calcDamage(any attacker, any defender, any skill, any rng)
+      local result = { hit = false, lines = {}, total = 0 }
+      if rng() >= self:hitChance(attacker.accuracy, defender.avoid) then
+        return result
+      end
+      result.hit = true
+
+      local maxDamage = attacker.attack * skill.damagePercent / 100
+      local minDamage = maxDamage * self:clamp(attacker.mastery, 0.1, 0.9)
+
+      for i = 1, skill.hitCount do
+        local damage = minDamage + (maxDamage - minDamage) * rng()
+        local critical = rng() < attacker.critRate
+        if critical then damage = damage * 1.5 end
+        damage = math.floor(damage - defender.defense * 0.5)
+        if damage < 1 then damage = 1 end   -- 맞았으면 최소 1
+        result.lines[i] = { damage = damage, critical = critical }
+        result.total = result.total + damage
+      end
+      return result
+    end
+
+end

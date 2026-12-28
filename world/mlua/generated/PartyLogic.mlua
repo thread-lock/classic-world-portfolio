@@ -1,0 +1,84 @@
+-- 생성된 파일입니다. 직접 고치지 마세요. 원본: world/logic/party.lua
+-- 다시 만들기: npm run gen:mlua   (원본과 다르면 테스트가 실패합니다)
+
+@Logic
+script PartyLogic extends Logic
+
+    property number MAX_MEMBERS = 6
+    property number INVITE_SECONDS = 30
+
+    method any new()
+      return { nextId = 0, parties = {}, partyOf = {}, invites = {} }
+    end
+
+    method any of(any p, any userId)
+      local id = p.partyOf[userId]
+      if id == nil then return nil end
+      return p.parties[id]
+    end
+
+    method any invite(any p, any fromId, any toId, any now)
+      if fromId == toId then return 'PARTY_SELF' end
+      if p.partyOf[toId] ~= nil then return 'PARTY_ALREADY' end
+      local party = self:of(p, fromId)
+      if party ~= nil then
+        if party.leader ~= fromId then return 'PARTY_NOT_LEADER' end
+        if #party.members >= self.MAX_MEMBERS then return 'PARTY_FULL' end
+      end
+      p.invites[toId] = { fromId = fromId, untilTime = now + self.INVITE_SECONDS }
+      return nil
+    end
+
+    method any accept(any p, any userId, any now)
+      local invite = p.invites[userId]
+      p.invites[userId] = nil
+      if invite == nil or now >= invite.untilTime then return 'PARTY_NO_INVITE' end
+      if p.partyOf[userId] ~= nil then return 'PARTY_ALREADY' end
+      local party = self:of(p, invite.fromId)
+      if party == nil then
+        p.nextId = p.nextId + 1
+        party = { id = p.nextId, leader = invite.fromId, members = { invite.fromId } }
+        p.parties[party.id] = party
+        p.partyOf[invite.fromId] = party.id
+      end
+      if party.leader ~= invite.fromId then return 'PARTY_NO_INVITE' end
+      if #party.members >= self.MAX_MEMBERS then return 'PARTY_FULL' end
+      party.members[#party.members + 1] = userId
+      p.partyOf[userId] = party.id
+      return nil
+    end
+
+    method any leave(any p, any userId)
+      p.invites[userId] = nil
+      -- 나간 사람이 보낸 초대도 없앤다. 남겨 두면 없는 사람과 파티가 맺어진다.
+      for toId, invite in pairs(p.invites) do
+        if invite.fromId == userId then invite.untilTime = 0 end
+      end
+      local party = self:of(p, userId)
+      if party == nil then return {} end
+      p.partyOf[userId] = nil
+      local rest = {}
+      for _, id in ipairs(party.members) do
+        if id ~= userId then rest[#rest + 1] = id end
+      end
+      if #rest <= 1 then
+        if rest[1] ~= nil then p.partyOf[rest[1]] = nil end
+        p.parties[party.id] = nil
+        return rest
+      end
+      party.members = rest
+      if party.leader == userId then party.leader = rest[1] end
+      return rest
+    end
+
+    method any friends(any p, any userId)
+      local set = {}
+      local party = self:of(p, userId)
+      if party == nil then return set end
+      for _, id in ipairs(party.members) do
+        if id ~= userId then set[id] = true end
+      end
+      return set
+    end
+
+end
